@@ -1,0 +1,22 @@
+# Python environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Packaging / build artifacts
+dist/
+build/
+*.egg-info/
+
+# Local runtime, Vault, and OS files
+runtime.json
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.duckdb
+*.duckdb.wal
+.DS_Store
