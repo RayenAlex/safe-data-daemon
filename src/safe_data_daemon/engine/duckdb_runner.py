@@ -29,6 +29,7 @@ import re
 import secrets
 import statistics
 import threading
+import time
 import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
@@ -214,6 +215,7 @@ _FORBIDDEN_SQL_FUNCTIONS = frozenset(
 class SensitivityKind(str, Enum):
     """Sensitive column categories inferred during ingest."""
 
+    SECRET = "SECRET"
     PERSON = "PERSON"
     PHONE = "PHONE"
     ID_CARD = "ID_CARD"
@@ -507,6 +509,18 @@ class FrozenStagingSnapshot:
     row_count: int
 
 
+@dataclass(frozen=True, slots=True)
+class ReadOnlyQueryResult:
+    """Bounded read-only DuckDB query result over a dataset's raw_* tables."""
+
+    columns: tuple[str, ...]
+    rows: tuple[tuple[Any, ...], ...]
+    truncated: bool
+    duration_ms: int
+    normalized_sql: str
+    raw_tables: tuple[str, ...]
+
+
 # ---------------------------------------------------------------------------
 # Opaque ID, Identifier & Canonical Hash Helpers
 # ---------------------------------------------------------------------------
@@ -646,6 +660,36 @@ _RE_DATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 # Priority-ordered header keyword rules so compound Chinese/English headers
 # (e.g. 邮箱地址 -> EMAIL, 客户公司名称 -> ORG, 联系电话 -> PHONE) resolve cleanly.
 _HEADER_RULES: tuple[tuple[SensitivityKind, tuple[str, ...]], ...] = (
+    (
+        SensitivityKind.SECRET,
+        (
+            "密钥",
+            "私钥",
+            "密码",
+            "口令",
+            "凭证",
+            "apikey",
+            "api_key",
+            "secret_key",
+            "secretkey",
+            "access_key",
+            "accesskey",
+            "private_key",
+            "privatekey",
+            "auth_key",
+            "authkey",
+            "access_token",
+            "auth_token",
+            "refresh_token",
+            "bearer_token",
+            "session_token",
+            "api_token",
+            "secret",
+            "password",
+            "passwd",
+            "credential",
+        ),
+    ),
     (
         SensitivityKind.EMAIL,
         ("邮箱", "电子邮箱", "邮件", "email", "e-mail", "e_mail", "mail_addr"),
@@ -1531,6 +1575,9 @@ def _synth_single_value(profile: ColumnProfile, rng: random.Random, idx: int) ->
     sens = profile.sensitivity
     is_cjk = profile.script_kind in {"cjk", "mixed"}
     target_len = profile.median_length
+
+    if sens == SensitivityKind.SECRET:
+        return f"sk-synth-{(idx + 1):04d}xxxx"
 
     if sens == SensitivityKind.PERSON:
         if is_cjk:
@@ -2540,6 +2587,51 @@ class DuckDBRunner:
             max_output_rows=max_output_rows,
             run_id=run_id,
             staging_id=staging_id,
+        )
+
+    def run_readonly_query(
+        self,
+        *,
+        dataset_id: str,
+        duckdb_sql: str,
+        max_rows: int = 500,
+        duckdb_path: Path | None = None,
+    ) -> ReadOnlyQueryResult:
+        """Execute a validated read-only SQL query against a dataset's raw_* tables."""
+        validate_opaque_id(dataset_id, _RE_OPAQUE_DATASET_ID, "dataset_id")
+        db_path = duckdb_path if duckdb_path is not None else self._dataset_duckdb_path(dataset_id)
+        if not db_path.is_file():
+            raise PipelineExecutionError(f"Dataset Vault DuckDB does not exist: {dataset_id}")
+
+        capped = max(1, int(max_rows))
+        t0 = time.perf_counter()
+        ro_conn = _connect_offline_duckdb(
+            db_path,
+            read_only=True,
+            memory_limit=self.memory_limit,
+            threads=self.threads,
+            lock_config=True,
+        )
+        try:
+            raw_tables = self._list_raw_tables(ro_conn)
+            normalized = validate_and_normalize_sql(duckdb_sql, allowed_tables=raw_tables)
+            cursor = _execute_with_timeout(ro_conn, normalized.sql, self.query_timeout_seconds)
+            description = cursor.description or []
+            out_columns = tuple(str(col[0]) for col in description)
+            fetched = cursor.fetchmany(capped + 1)
+            truncated = len(fetched) > capped
+            out_rows = tuple(tuple(r) for r in fetched[:capped])
+        finally:
+            ro_conn.close()
+
+        duration_ms = int((time.perf_counter() - t0) * 1000)
+        return ReadOnlyQueryResult(
+            columns=out_columns,
+            rows=out_rows,
+            truncated=truncated,
+            duration_ms=duration_ms,
+            normalized_sql=normalized.sql,
+            raw_tables=tuple(raw_tables),
         )
 
     def _run_test_dummy(

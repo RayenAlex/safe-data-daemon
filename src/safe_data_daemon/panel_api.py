@@ -10,6 +10,7 @@ import secrets
 import urllib.parse
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal
 
 import duckdb
@@ -38,6 +39,8 @@ from .audit_store import (
 )
 from .config import classify_token, utc_now_iso
 from .db_service import (
+    HARD_BROWSE_MAX_ROWS,
+    MAX_MASKED_QUERY_ROWS,
     CommitExecutionError,
     ConnectionNotFoundError,
     DbService,
@@ -47,7 +50,14 @@ from .db_service import (
     StagingHashMismatchError as DbStagingHashMismatchError,
     StagingNotFoundError,
     WriteCredentialNotConfiguredError,
+    _RE_NUMERIC_CN_PHONE,
+    _bucket_amount,
+    _infer_alias_strategies_from_sql,
+    _luhn_valid,
+    _sanitize_audit_column_name,
+    _sanitize_audit_columns,
     detect_sensitive_column_kind,
+    sanitize_sql_for_audit,
 )
 from .engine.duckdb_runner import (
     DatasetIngestResult,
@@ -209,6 +219,24 @@ class XlsxInspectDummyToolRequest(BaseModel):
     dataset_id: str = Field(..., min_length=4, max_length=64)
     sheet: str | None = None
     include_masked_text_samples: int = Field(default=0, ge=0, le=5)
+
+
+class XlsxBrowseToolRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: str = Field(..., min_length=4, max_length=64)
+    sql: str = Field(..., min_length=1)
+    max_rows: int = Field(default=500, ge=1, le=5000)
+    agent: str = Field(default="mcp", min_length=1, max_length=64)
+
+
+class XlsxQueryMaskedToolRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: str = Field(..., min_length=4, max_length=64)
+    sql: str = Field(..., min_length=1)
+    limit: int = Field(default=30, ge=1)
+    agent: str = Field(default="mcp", min_length=1, max_length=64)
 
 
 class L2ExtractSpecInput(BaseModel):
@@ -2167,6 +2195,444 @@ def create_bridge_router(
 
         # Strict FR-2 whitelist: { stagingId, stagingHash, stats, sdcErrorClusters } ONLY.
         return final_result.to_mcp_dict()
+
+    @router.post("/tools/xlsx_browse")
+    def bridge_xlsx_browse(
+        payload: XlsxBrowseToolRequest,
+        request: Request,
+        _role: Any = Depends(bridge_auth),
+    ) -> dict[str, Any]:
+        state = _get_daemon_state(request)
+        runner = _get_duckdb_runner(request)
+
+        ds = state.get_dataset(payload.dataset_id)
+        if ds is None or not ds.duckdb_path.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "dataset_not_found", "message": f"Dataset '{payload.dataset_id}' not found"},
+            )
+
+        capped = min(max(1, int(payload.max_rows)), HARD_BROWSE_MAX_ROWS)
+        try:
+            q_res = runner.run_readonly_query(
+                dataset_id=ds.dataset_id,
+                duckdb_sql=payload.sql,
+                max_rows=capped,
+                duckdb_path=ds.duckdb_path,
+            )
+        except EngineError as exc:
+            _raise_for_engine_error(exc)
+
+        columns = list(q_res.columns)
+        rows = [[_serialize_json_safe(v) for v in row] for row in q_res.rows]
+        audit_sql = sanitize_sql_for_audit(q_res.normalized_sql, dialect="postgres")
+        audit_columns = _sanitize_audit_columns(columns, dialect="postgres")
+        browse_id = f"brw_{secrets.token_hex(8)}"
+        record_id = new_record_id()
+
+        state.register_browse_view(
+            connection=f"{ds.filename} ({ds.dataset_id})",
+            sql_summary=audit_sql,
+            columns=columns,
+            rows=rows,
+            duration_ms=float(q_res.duration_ms),
+            browse_id=browse_id,
+            audit_record_id=record_id,
+        )
+
+        model_payload = {
+            "browseId": browse_id,
+            "datasetId": ds.dataset_id,
+            "rowCount": len(rows),
+            "columns": columns,
+            "truncated": q_res.truncated,
+            "durationMs": q_res.duration_ms,
+        }
+        state.audit_store.create_record(
+            AuditRecord(
+                record_id=record_id,
+                source="xlsx",
+                dataset_id=ds.dataset_id,
+                browse_id=browse_id,
+                target_name=f"{ds.filename} · xlsx_browse",
+                agent=payload.agent,
+                policy_version=state.config.masking_rules.policy_version,
+                tier=ds.tier,
+                status="browsed",
+                summary=f"xlsx_browse · {len(rows)} 行 · 0 字节出网",
+                steps=[
+                    FlowStep(step=1, label="本地只读查询", detail=f"{ds.filename} · {len(rows)} 行", status="done"),
+                    FlowStep(step=2, label="全列隔离", detail=f"0 字节原行给模型 · {q_res.duration_ms}ms", status="done"),
+                    FlowStep(step=3, label="本机登记视图", detail=browse_id, status="done"),
+                    FlowStep(step=4, label="仅回不透明 ID", detail=f"{payload.agent} 仅收到行数与列名", status="done"),
+                    FlowStep(step=5, label="明文留本机", detail="仅通过鉴权面板查阅", status="done"),
+                ],
+                metadata={
+                    "tool": "xlsx_browse",
+                    "dataset_id": ds.dataset_id,
+                    "sql": audit_sql,
+                    "columns": audit_columns,
+                    "row_count": len(rows),
+                    "truncated": q_res.truncated,
+                    "duration_ms": q_res.duration_ms,
+                    "model_payload": {**model_payload, "columns": audit_columns},
+                },
+            )
+        )
+
+        # Strict FR-2 whitelist: opaque browseId ONLY (zero URLs, zero raw rows, zero disk paths).
+        return model_payload
+
+    @router.post("/tools/xlsx_query_masked")
+    def bridge_xlsx_query_masked(
+        payload: XlsxQueryMaskedToolRequest,
+        request: Request,
+        _role: Any = Depends(bridge_auth),
+    ) -> dict[str, Any]:
+        state = _get_daemon_state(request)
+        runner = _get_duckdb_runner(request)
+
+        ds = state.get_dataset(payload.dataset_id)
+        if ds is None or not ds.duckdb_path.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "dataset_not_found", "message": f"Dataset '{payload.dataset_id}' not found"},
+            )
+
+        hard_cap = min(state.config.masking_rules.db_query_masked_max_rows, MAX_MASKED_QUERY_ROWS)
+        effective_limit = min(max(1, int(payload.limit or hard_cap)), hard_cap)
+
+        try:
+            q_res = runner.run_readonly_query(
+                dataset_id=ds.dataset_id,
+                duckdb_sql=payload.sql,
+                max_rows=effective_limit,
+                duckdb_path=ds.duckdb_path,
+            )
+        except EngineError as exc:
+            _raise_for_engine_error(exc)
+
+        columns = list(q_res.columns)
+        base_table_schemas: dict[str, list[str]] = {}
+        sheet_col_strategies: dict[str, dict[str, str]] = {}
+        for s_meta in ds.sheets:
+            tname = str(s_meta.get("tableName") or "").strip()
+            s_cols: list[str] = ["row_id"]
+            sensitive_set = set(ds.sensitive_columns.get(tname, []))
+            for c_meta in s_meta.get("columns", []):
+                cname = str(c_meta.get("name") or "").strip()
+                if not cname:
+                    continue
+                s_cols.append(cname)
+                raw_kind = str(c_meta.get("sensitivity") or "").strip().upper()
+                auto_kind = detect_sensitive_column_kind(cname)
+                # Prefer explicit SECRET over lower-priority heuristics; otherwise honor ingest sensitivity.
+                eff_kind = "SECRET" if (raw_kind == "SECRET" or auto_kind == "SECRET") else (raw_kind or auto_kind)
+                if eff_kind is None and cname in sensitive_set:
+                    eff_kind = "SENSITIVE"
+                if eff_kind is not None:
+                    if eff_kind == "AMOUNT":
+                        strategy = "range"
+                    elif eff_kind == "REMARK":
+                        strategy = "remark"
+                    else:
+                        strategy = "pseudonym"
+                    sheet_col_strategies[cname] = {"kind": eff_kind, "strategy": strategy}
+            if tname:
+                base_table_schemas[tname.lower()] = s_cols
+
+        rules_dict = state.config.masking_rules.model_dump(mode="python")
+        dummy_cfg = SimpleNamespace(dialect="duckdb", masking_columns=sheet_col_strategies)
+        alias_strategies = _infer_alias_strategies_from_sql(
+            q_res.normalized_sql,
+            columns,
+            dummy_cfg,
+            rules_dict,
+            base_table_schemas=base_table_schemas,
+        )
+
+        col_strategies: dict[str, dict[str, Any]] = {}
+        for col in columns:
+            if alias_strategies.get(col, {}).get("skip"):
+                continue
+            configured = (
+                rules_dict.get("columns", {}).get(col)
+                if isinstance(rules_dict.get("columns"), dict)
+                else None
+            )
+            if isinstance(configured, dict):
+                col_strategies[col] = {
+                    "kind": str(configured.get("kind") or "SENSITIVE").upper(),
+                    "strategy": str(configured.get("strategy") or "pseudonym"),
+                    "detector": f"configured:{configured.get('strategy') or 'pseudonym'}",
+                }
+                continue
+            if col in sheet_col_strategies:
+                sc = sheet_col_strategies[col]
+                col_strategies[col] = {
+                    "kind": sc["kind"],
+                    "strategy": sc["strategy"],
+                    "detector": f"dataset_column:{sc['kind']}",
+                }
+                continue
+            if col in alias_strategies:
+                col_strategies[col] = alias_strategies[col]
+                continue
+            auto_kind = detect_sensitive_column_kind(col)
+            if auto_kind is not None:
+                strategy = "range" if auto_kind == "AMOUNT" else "pseudonym"
+                col_strategies[col] = {
+                    "kind": auto_kind,
+                    "strategy": strategy,
+                    "detector": f"auto_column:{auto_kind}",
+                }
+
+        effective_allow = set(state.config.masking_rules.allowlist) | set(ds.allowlist) | state.list_allowed_terms()
+        effective_allow_lower = {term.strip().lower() for term in effective_allow if term and term.strip()}
+
+        def _is_allowed(val_str: str) -> bool:
+            norm = val_str.strip().lower()
+            return bool(norm) and norm in effective_allow_lower
+
+        pipeline = _get_masking_pipeline(request)
+        _ensure_dataset_index(request, ds)
+
+        masked_rows: list[dict[str, Any]] = []
+        hit_summary: dict[str, int] = {}
+        detections_by_token: dict[str, dict[str, Any]] = {}
+        diff_blocks: list[dict[str, Any]] = []
+
+        for row_idx, raw_row in enumerate(q_res.rows):
+            out_row: dict[str, Any] = {}
+            changed_fields: list[dict[str, Any]] = []
+            for col_idx, (col, raw_val) in enumerate(zip(columns, raw_row)):
+                audit_col = _sanitize_audit_column_name(col, dialect="postgres")
+                val = _serialize_json_safe(raw_val)
+                if val is None or val == "":
+                    out_row[col] = val
+                    continue
+
+                strat = col_strategies.get(col)
+                if strat is not None and strat.get("strategy") == "remark":
+                    plain_str = str(val)
+                    if ds.tier == "L1":
+                        if _is_allowed(plain_str):
+                            out_row[col] = val
+                            continue
+                        token = state.vault.register("REMARK", plain_str, dataset_id=ds.dataset_id)
+                        out_row[col] = token
+                        hit_summary["REMARK"] = hit_summary.get("REMARK", 0) + 1
+                        det = detections_by_token.setdefault(
+                            token,
+                            {
+                                "token": token,
+                                "category": "REMARK",
+                                "detector": "l1_remark_redact",
+                                "locations": [],
+                                "count": 0,
+                            },
+                        )
+                        det["count"] += 1
+                        if len(det["locations"]) < 20:
+                            det["locations"].append({"row": row_idx + 1, "column": audit_col, "column_index": col_idx})
+                        changed_fields.append({"column": audit_col, "token": token, "masked": token})
+                    else:
+                        m_res = pipeline.mask_text(
+                            plain_str,
+                            dataset_id=ds.dataset_id,
+                            allowlist=effective_allow,
+                            custom_terms=ds.custom_terms,
+                            require_guard=False,
+                        )
+                        out_row[col] = m_res.masked
+                        if m_res.hits:
+                            for hit in m_res.hits:
+                                h_kind = str(hit.get("category") or "SENSITIVE").upper()
+                                h_tok = str(hit.get("token") or "")
+                                if not h_tok:
+                                    continue
+                                hit_summary[h_kind] = hit_summary.get(h_kind, 0) + 1
+                                det = detections_by_token.setdefault(
+                                    h_tok,
+                                    {
+                                        "token": h_tok,
+                                        "category": h_kind,
+                                        "detector": str(hit.get("detector") or "masking_pipeline"),
+                                        "locations": [],
+                                        "count": 0,
+                                    },
+                                )
+                                det["count"] += 1
+                                if len(det["locations"]) < 20:
+                                    det["locations"].append({"row": row_idx + 1, "column": audit_col, "column_index": col_idx})
+                            first_tok = str(m_res.hits[0].get("token") or "")
+                            changed_fields.append({"column": audit_col, "token": first_tok, "masked": m_res.masked})
+                elif strat is not None:
+                    kind = str(strat["kind"]).upper()
+                    plain_str = str(val)
+                    if _is_allowed(plain_str):
+                        out_row[col] = val
+                        continue
+                    token = state.vault.register(kind, plain_str, dataset_id=ds.dataset_id)
+                    masked_val = _bucket_amount(plain_str) if strat.get("strategy") == "range" else token
+                    out_row[col] = masked_val
+                    hit_summary[kind] = hit_summary.get(kind, 0) + 1
+                    det = detections_by_token.setdefault(
+                        token,
+                        {
+                            "token": token,
+                            "category": kind,
+                            "detector": str(strat.get("detector") or f"dataset_column:{kind}"),
+                            "locations": [],
+                            "count": 0,
+                        },
+                    )
+                    det["count"] += 1
+                    if len(det["locations"]) < 20:
+                        det["locations"].append({"row": row_idx + 1, "column": audit_col, "column_index": col_idx})
+                    changed_fields.append({"column": audit_col, "token": token, "masked": masked_val})
+                elif isinstance(val, str):
+                    m_res = pipeline.mask_text(
+                        val,
+                        dataset_id=ds.dataset_id,
+                        allowlist=effective_allow,
+                        custom_terms=ds.custom_terms,
+                        require_guard=False,
+                    )
+                    out_row[col] = m_res.masked
+                    if m_res.hits:
+                        for hit in m_res.hits:
+                            h_kind = str(hit.get("category") or "SENSITIVE").upper()
+                            h_tok = str(hit.get("token") or "")
+                            if not h_tok:
+                                continue
+                            hit_summary[h_kind] = hit_summary.get(h_kind, 0) + 1
+                            det = detections_by_token.setdefault(
+                                h_tok,
+                                {
+                                    "token": h_tok,
+                                    "category": h_kind,
+                                    "detector": str(hit.get("detector") or "masking_pipeline"),
+                                    "locations": [],
+                                    "count": 0,
+                                },
+                            )
+                            det["count"] += 1
+                            if len(det["locations"]) < 20:
+                                det["locations"].append({"row": row_idx + 1, "column": audit_col, "column_index": col_idx})
+                        first_tok = str(m_res.hits[0].get("token") or "")
+                        changed_fields.append({"column": audit_col, "token": first_tok, "masked": m_res.masked})
+                elif (isinstance(val, int) and not isinstance(val, bool)) or (
+                    isinstance(val, float) and val.is_integer() and abs(val) < 1e20
+                ):
+                    num_str = str(int(val))
+                    numeric_kind: str | None = None
+                    if _RE_NUMERIC_CN_PHONE.fullmatch(num_str):
+                        numeric_kind = "PHONE"
+                    elif len(num_str) >= 15 and _luhn_valid(num_str):
+                        numeric_kind = "BANK_CARD"
+                    if numeric_kind is not None and not _is_allowed(num_str):
+                        token = state.vault.register(numeric_kind, num_str, dataset_id=ds.dataset_id)
+                        out_row[col] = token
+                        hit_summary[numeric_kind] = hit_summary.get(numeric_kind, 0) + 1
+                        det = detections_by_token.setdefault(
+                            token,
+                            {
+                                "token": token,
+                                "category": numeric_kind,
+                                "detector": f"numeric_pii:{numeric_kind}",
+                                "locations": [],
+                                "count": 0,
+                            },
+                        )
+                        det["count"] += 1
+                        if len(det["locations"]) < 20:
+                            det["locations"].append({"row": row_idx + 1, "column": audit_col, "column_index": col_idx})
+                        changed_fields.append({"column": audit_col, "token": token, "masked": token})
+                    else:
+                        out_row[col] = val
+                else:
+                    out_row[col] = val
+
+            masked_rows.append(out_row)
+            if changed_fields and len(diff_blocks) < 10:
+                diff_blocks.append({"sheet": ds.filename, "row": row_idx + 1, "fields": changed_fields})
+
+        audit_detections = [
+            AuditDetectionEntry(
+                token=d["token"],
+                category=d["category"],
+                detector=d["detector"],
+                locations=d["locations"],
+                count=d["count"],
+                allowed=False,
+            )
+            for d in detections_by_token.values()
+        ]
+        total_hits = sum(hit_summary.values())
+        record_id = new_record_id()
+        if audit_detections:
+            state.vault.pin_batch(record_id, [d.token for d in audit_detections])
+
+        audit_sql = sanitize_sql_for_audit(q_res.normalized_sql, dialect="postgres")
+        audit_columns = _sanitize_audit_columns(columns, dialect="postgres")
+        masked_columns_summary = {col: strat["kind"] for col, strat in col_strategies.items()}
+        audit_masked_columns = {
+            _sanitize_audit_column_name(col, dialect="postgres"): kind
+            for col, kind in masked_columns_summary.items()
+        }
+
+        audit_rec = AuditRecord(
+            record_id=record_id,
+            source="xlsx",
+            dataset_id=ds.dataset_id,
+            target_name=f"{ds.filename} · xlsx_query_masked",
+            agent=payload.agent,
+            policy_version=state.config.masking_rules.policy_version,
+            tier=ds.tier,
+            status="masked",
+            summary=f"xlsx_query_masked · {len(masked_rows)} 行 · 脱敏 {total_hits} 处",
+            steps=[
+                FlowStep(step=1, label="本地只读查询", detail=f"{ds.filename} · {len(masked_rows)} 行", status="done"),
+                FlowStep(
+                    step=2,
+                    label=f"发现 {len(audit_detections)} 个敏感值",
+                    detail=f"列谱继承 + 5 层脱敏 · {q_res.duration_ms}ms",
+                    status="done",
+                ),
+                FlowStep(step=3, label=f"脱敏 {total_hits} 处", detail="60-bit 可逆占位 / 区间", status="done"),
+                FlowStep(step=4, label="发给模型", detail=f"{payload.agent} · 仅 {len(masked_rows)} 行脱敏结果", status="done"),
+                FlowStep(step=5, label="原表留本机", detail="明文仅驻留本机内存", status="done"),
+            ],
+            total_masked_count=total_hits,
+            category_counts=dict(hit_summary),
+            detections=audit_detections,
+            metadata={
+                "tool": "xlsx_query_masked",
+                "dataset_id": ds.dataset_id,
+                "sql": audit_sql,
+                "columns": audit_columns,
+                "masked_columns": audit_masked_columns,
+                "row_count": len(masked_rows),
+                "truncated": q_res.truncated,
+                "duration_ms": q_res.duration_ms,
+                "diff_blocks": diff_blocks,
+            },
+        )
+        audit_rec.recompute_counts()
+        state.audit_store.create_record(audit_rec)
+
+        return {
+            "datasetId": ds.dataset_id,
+            "columns": columns,
+            "rows": masked_rows[:MAX_MASKED_QUERY_ROWS],
+            "rowCount": len(masked_rows),
+            "truncated": q_res.truncated,
+            "maskedColumns": masked_columns_summary,
+            "hitSummary": hit_summary,
+            "recordId": record_id,
+            "durationMs": q_res.duration_ms,
+        }
 
     return router
 

@@ -41,7 +41,7 @@ DEFAULT_SENSITIVE_COLUMN_PATTERNS: list[str] = [
     r"(?i)(^|_)(salary|wage|bonus|income|amount|price|revenue|pay|cost)(_|$|\d)",
     r"(?i)(^|_)(name|real_name|full_name|customer|client|contact|person|owner)(_|$|\d)",
     r"(?i)(^|_)(company|org|corp|enterprise|vendor|supplier|merchant)(_|$|\d)",
-    r"(?i)(^|_)(secret|password|passwd|pwd|token|api_key|private_key)(_|$|\d)",
+    r"(?i)(^|_)(secret|password|passwd|pwd|token|api[_-]?key|apikey|private[_-]?key|privatekey|access[_-]?key|accesskey|secret[_-]?key|secretkey|credential)(_|$|\d)",
     r"(手机|电话|联系方式|身份证|证件号|银行卡|卡号|账号|邮箱|住址|地址|薪资|工资|奖金|金额|单价|总价|回款|姓名|客户|联系人|公司|企业|单位|密码|密钥)",
 ]
 

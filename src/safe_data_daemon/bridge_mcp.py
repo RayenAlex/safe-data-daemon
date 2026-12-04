@@ -1,4 +1,4 @@
-"""Stateless stdio MCP Bridge for safe-data-daemon (discovery-only, 6 canonical tools)."""
+"""Stateless stdio MCP Bridge for safe-data-daemon (discovery-only, 8 canonical tools)."""
 
 from __future__ import annotations
 
@@ -37,6 +37,8 @@ CANONICAL_TOOL_NAMES: tuple[str, ...] = (
     "db_query_masked",
     "db_export_xlsx",
     "xlsx_inspect_dummy",
+    "xlsx_browse",
+    "xlsx_query_masked",
     "xlsx_run_pipeline",
 )
 
@@ -87,7 +89,7 @@ def ensure_utf8_stdio() -> None:
 
 
 def build_tool_definitions() -> list[types.Tool]:
-    """Return the 6 canonical Slice 1 FR-2 MCP tools (never exposes staging_commit)."""
+    """Return the 8 canonical FR-2 MCP tools (never exposes staging_commit)."""
     return [
         types.Tool(
             name="db_schema",
@@ -206,6 +208,62 @@ def build_tool_definitions() -> list[types.Tool]:
             },
         ),
         types.Tool(
+            name="xlsx_browse",
+            description=(
+                "Execute a single read-only DuckDB SELECT / WITH query against an uploaded .xlsx dataset's "
+                "raw_<sheet> tables and register a local plaintext viewer in T3 Code (no DB connection required). "
+                "Returns only opaque browseId, datasetId, rowCount, columns, truncated, and durationMs "
+                "(zero business rows or URLs)."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "dataset_id": {"type": "string", "description": "Opaque dataset ID (ds_...)."},
+                    "sql": {
+                        "type": "string",
+                        "description": "Single-statement read-only DuckDB SELECT / WITH query reading raw_<sheet> tables.",
+                    },
+                    "max_rows": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 5000,
+                        "default": 500,
+                        "description": "Maximum rows to retain in the local plaintext viewer.",
+                    },
+                },
+                "required": ["dataset_id", "sql"],
+                "additionalProperties": False,
+            },
+        ),
+        types.Tool(
+            name="xlsx_query_masked",
+            description=(
+                "Run a read-only DuckDB SELECT / WITH query against an uploaded .xlsx dataset's raw_<sheet> "
+                "tables capped at <= 30 rows (no DB connection required). Sensitive columns (including apiKey, "
+                "phone, ID card, org, amount, etc.) are automatically masked with reversible placeholders so "
+                "aggregations and rankings can be answered safely while the user reveals original values locally."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "dataset_id": {"type": "string", "description": "Opaque dataset ID (ds_...)."},
+                    "sql": {
+                        "type": "string",
+                        "description": "Single-statement read-only DuckDB SELECT / WITH query reading raw_<sheet> tables.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 30,
+                        "default": 30,
+                        "description": "Row cap (hard limit 30).",
+                    },
+                },
+                "required": ["dataset_id", "sql"],
+                "additionalProperties": False,
+            },
+        ),
+        types.Tool(
             name="xlsx_run_pipeline",
             description=(
                 "Execute a DuckDB SQL transformation pipeline in test_dummy or stage_real mode. "
@@ -319,6 +377,30 @@ def sanitize_tool_result(tool_name: str, payload: Mapping[str, Any]) -> dict[str
             "dummyRows": _strip_forbidden_keys(dict(payload.get("dummyRows", {}))),
             "maskedRemarkSamples": _strip_forbidden_keys(samples[:5]),
             "mode": mode,
+        }
+
+    if tool_name == "xlsx_browse":
+        return {
+            "browseId": payload.get("browseId"),
+            "datasetId": payload.get("datasetId"),
+            "rowCount": int(payload.get("rowCount", 0)),
+            "columns": list(payload.get("columns", [])),
+            "truncated": bool(payload.get("truncated", False)),
+            "durationMs": payload.get("durationMs", 0),
+        }
+
+    if tool_name == "xlsx_query_masked":
+        rows = list(payload.get("rows", []))[:30]
+        return {
+            "datasetId": payload.get("datasetId"),
+            "columns": list(payload.get("columns", [])),
+            "rows": [_strip_forbidden_keys(r) for r in rows],
+            "rowCount": min(int(payload.get("rowCount", len(rows))), 30),
+            "truncated": bool(payload.get("truncated", False)),
+            "maskedColumns": dict(payload.get("maskedColumns", {})),
+            "hitSummary": dict(payload.get("hitSummary", {})),
+            "recordId": payload.get("recordId"),
+            "durationMs": payload.get("durationMs", 0),
         }
 
     if tool_name == "xlsx_run_pipeline":
@@ -441,13 +523,20 @@ class DaemonBridgeClient:
         return info
 
     async def call_tool(self, tool_name: str, arguments: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        """Forward one of the 6 canonical tools to /bridge/tools/<name> with bridge_token."""
+        """Forward one of the canonical tools to /bridge/tools/<name> with bridge_token."""
         if tool_name not in CANONICAL_TOOL_NAMES:
             raise ValueError("Requested tool is not permitted by safe-data-mcp-bridge.")
 
         info = await self.discover_and_probe()
         body = dict(arguments or {})
-        if tool_name in {"db_browse", "db_query_masked", "db_export_xlsx", "xlsx_run_pipeline"}:
+        if tool_name in {
+            "db_browse",
+            "db_query_masked",
+            "db_export_xlsx",
+            "xlsx_browse",
+            "xlsx_query_masked",
+            "xlsx_run_pipeline",
+        }:
             body.setdefault("agent", self.agent)
 
         url = f"{info.base_url}/bridge/tools/{tool_name}"

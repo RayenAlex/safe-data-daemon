@@ -634,6 +634,7 @@ def _probe_base_table_schemas_for_stars(
         "postgresql": "postgres",
         "mysql": "mysql",
         "sqlite": "sqlite",
+        "duckdb": "duckdb",
     }.get(dialect_raw, "postgres")
     sanitized_sql = sanitize_sql_for_audit(
         sql,
@@ -689,6 +690,7 @@ def _infer_alias_strategies_from_sql(
         "postgresql": "postgres",
         "mysql": "mysql",
         "sqlite": "sqlite",
+        "duckdb": "duckdb",
     }.get(dialect_raw, "postgres")
 
     sanitized_sql = sanitize_sql_for_audit(
@@ -794,7 +796,7 @@ _SENSITIVE_COL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "SECRET",
         re.compile(
-            r"(secret|password|passwd|pwd|token|api[_-]?key|private[_-]?key|access[_-]?key|credential|auth[_-]?key|密钥|密码|口令)",
+            r"(secret|password|passwd|pwd|api[_-]?key|private[_-]?key|access[_-]?key|credential|auth[_-]?key|(?:access|auth|refresh|bearer|session|csrf|jwt|oauth|api)[_-]?token|(?<![a-z0-9])(?<!total_)(?<!input_)(?<!output_)(?<!prompt_)(?<!completion_)(?<!cached_)(?<!used_)(?<!max_)(?<!min_)(?<!avg_)token(?!s\b|[_-]?(?:count|usage|used|sum|total|limit|budget|rate|price|cost|pack))(?![a-z0-9])|密钥|私钥|密码|口令)",
             re.IGNORECASE,
         ),
     ),
