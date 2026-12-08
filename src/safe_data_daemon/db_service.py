@@ -15,7 +15,7 @@ import sqlite3
 import time
 import urllib.parse
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -37,7 +37,8 @@ from .config import (
     DatabaseConnectionConfig,
     MaskingRulesConfig,
 )
-from .engine.duckdb_runner import compute_staging_hash
+from .engine.duckdb_runner import compute_staging_hash, match_strong_identifier_header
+from .masking.amount_rules import scan_static_and_amount_rules
 from .state import BrowseViewRecord, DaemonState, ExportRecord
 
 MAX_MASKED_QUERY_ROWS = 30
@@ -250,6 +251,74 @@ def _sanitize_audit_columns(columns: Sequence[str], *, dialect: str | None = Non
     return [_sanitize_audit_column_name(str(c), dialect=dialect) for c in columns]
 
 
+def _sanitize_output_columns(
+    columns: Sequence[str],
+    *,
+    dialect: str | None = None,
+    known_base_columns: Iterable[str] = (),
+) -> list[str]:
+    """Redact literals and static PII/IDENTIFIER values from engine-generated column names while keeping real headers."""
+    known_lower = {str(c).lower() for c in known_base_columns if c}
+    sanitized_list: list[str] = []
+    for raw_col in columns:
+        col_s = str(raw_col)
+        if col_s.lower() in known_lower:
+            sanitized_list.append(col_s)
+            continue
+        cleaned = _sanitize_audit_column_name(col_s, dialect=dialect)
+        hits = scan_static_and_amount_rules(cleaned)
+        guarded_hits = [
+            h
+            for h in hits
+            if h.kind in {
+                "SECRET",
+                "API_KEY",
+                "TOKEN",
+                "PASSWORD",
+                "PRIVATE_KEY",
+                "ID_CARD",
+                "IDENTIFIER",
+                "PHONE",
+                "BANK_CARD",
+                "EMAIL",
+            }
+        ]
+        if guarded_hits:
+            guarded_hits.sort(key=lambda h: (h.start, -(h.end - h.start)))
+            parts: list[str] = []
+            pos = 0
+            for h in guarded_hits:
+                if h.start < pos:
+                    continue
+                parts.append(cleaned[pos : h.start])
+                parts.append("?")
+                pos = h.end
+            parts.append(cleaned[pos:])
+            cleaned = "".join(parts)
+        sanitized_list.append(cleaned)
+    return sanitized_list
+
+
+def _collect_known_base_columns(base_table_schemas: Mapping[str, Sequence[str]]) -> set[str]:
+    known: set[str] = set()
+    for cols in base_table_schemas.values():
+        for col in cols:
+            if col:
+                known.add(str(col))
+    return known
+
+
+_RE_DB_ERR_SQ = re.compile(r"'(?:''|[^'])*'")
+_RE_DB_ERR_DQ = re.compile(r'"(?:""|[^"])*"')
+_RE_DB_ERR_NUM = re.compile(r"\b(?:0[xX][0-9a-fA-F]{4,}|\d{6,})\b")
+
+
+def _sanitize_db_error(exc: Exception) -> str:
+    msg = _RE_DB_ERR_SQ.sub("'<redacted>'", str(exc))
+    msg = _RE_DB_ERR_DQ.sub('"<redacted>"', msg)
+    return _RE_DB_ERR_NUM.sub("<redacted>", msg)
+
+
 def _luhn_valid(digits: str) -> bool:
     if not digits.isdigit() or not (13 <= len(digits) <= 19):
         return False
@@ -265,16 +334,149 @@ def _luhn_valid(digits: str) -> bool:
     return total % 10 == 0
 
 
+_SENSITIVITY_PRIORITY: dict[str, int] = {
+    "SECRET": 100,
+    "PRIVATE_KEY": 100,
+    "API_KEY": 100,
+    "TOKEN": 100,
+    "PASSWORD": 100,
+    "ID_CARD": 90,
+    "IDENTIFIER": 80,
+    "BANK_CARD": 70,
+    "ACCOUNT": 70,
+    "PHONE": 60,
+    "EMAIL": 50,
+    "PERSON": 40,
+    "ORG": 30,
+    "ORG_ALIAS": 30,
+    "ADDRESS": 20,
+    "AMOUNT": 15,
+    "SENSITIVE": 12,
+    "REMARK": 5,
+}
+
+_PREDICATE_GUARDED_KINDS: frozenset[str] = frozenset(
+    {
+        "SECRET",
+        "PRIVATE_KEY",
+        "API_KEY",
+        "TOKEN",
+        "PASSWORD",
+        "ID_CARD",
+        "IDENTIFIER",
+        "ORG",
+        "ORG_ALIAS",
+        "PERSON",
+        "PHONE",
+        "ADDRESS",
+        "BANK_CARD",
+        "ACCOUNT",
+        "EMAIL",
+        "SENSITIVE",
+    }
+)
+
+_SENSITIVE_PREDICATE_ERROR_MSG = (
+    "Sensitive column predicate rejected: literal comparisons, pattern matching (LIKE/ILIKE/GLOB/REGEXP), "
+    "and substring probes on sensitive columns are not permitted in masked queries; use column-to-column "
+    "comparisons or IS NULL / IS NOT NULL instead."
+)
+
+
+def _strategy_priority(strat: Mapping[str, Any] | None) -> int:
+    if not isinstance(strat, Mapping) or strat.get("skip"):
+        return -1
+    if strat.get("fail_closed"):
+        return 18
+    kind = str(strat.get("kind") or "SENSITIVE").upper()
+    return _SENSITIVITY_PRIORITY.get(kind, 12)
+
+
+def _merge_strategies(
+    a: dict[str, Any] | None,
+    b: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if a is None:
+        return b
+    if b is None:
+        return a
+    a_skip = bool(a.get("skip"))
+    b_skip = bool(b.get("skip"))
+    if a_skip and b_skip:
+        return a
+    if a_skip:
+        return b
+    if b_skip:
+        return a
+    return a if _strategy_priority(a) >= _strategy_priority(b) else b
+
+
+@dataclass(frozen=True, slots=True)
+class _ColumnSlot:
+    name: str | None
+    strategy: dict[str, Any] | None = None
+    is_pure_count: bool = False
+    source_cols: tuple[tuple[str, str], ...] = ()
+    is_literal_only: bool = False
+    is_unresolved: bool = False
+    is_explicitly_allowed: bool = False
+    is_normalized_col: bool = False
+
+
 @dataclass
 class _RelationScope:
     columns: list[tuple[str | None, dict[str, Any] | None]]
     by_name: dict[str, dict[str, Any] | None] = field(default_factory=dict)
+    slots: list[_ColumnSlot] = field(default_factory=list)
+    slot_by_name: dict[str, _ColumnSlot] = field(default_factory=dict)
+    unresolved: bool = False
 
     def __post_init__(self) -> None:
+        if not self.slots and self.columns:
+            self.slots = [
+                _ColumnSlot(
+                    name=col_name,
+                    strategy=strat,
+                    is_pure_count=bool(isinstance(strat, dict) and strat.get("skip")),
+                )
+                for col_name, strat in self.columns
+            ]
+        elif self.slots and not self.columns:
+            self.columns = [(s.name, s.strategy) for s in self.slots]
+
         if not self.by_name:
             for col_name, strat in self.columns:
                 if col_name:
-                    self.by_name[col_name.lower()] = strat
+                    key = col_name.lower()
+                    if key in self.by_name:
+                        self.by_name[key] = _merge_strategies(self.by_name[key], strat)
+                    else:
+                        self.by_name[key] = strat
+
+        if not self.slot_by_name:
+            for slot in self.slots:
+                if not slot.name:
+                    continue
+                key = slot.name.lower()
+                if key in self.slot_by_name:
+                    prev = self.slot_by_name[key]
+                    merged_strat = _merge_strategies(prev.strategy, slot.strategy)
+                    self.slot_by_name[key] = _ColumnSlot(
+                        name=slot.name,
+                        strategy=merged_strat,
+                        is_pure_count=prev.is_pure_count and slot.is_pure_count,
+                        source_cols=tuple(dict.fromkeys(prev.source_cols + slot.source_cols)),
+                        is_literal_only=prev.is_literal_only and slot.is_literal_only,
+                        is_unresolved=prev.is_unresolved or slot.is_unresolved,
+                        is_explicitly_allowed=(
+                            prev.is_explicitly_allowed
+                            and slot.is_explicitly_allowed
+                            and merged_strat is None
+                        ),
+                        is_normalized_col=prev.is_normalized_col and slot.is_normalized_col,
+                    )
+                else:
+                    self.slot_by_name[key] = slot
 
 
 def _is_masking_strategy(strat: dict[str, Any] | None) -> bool:
@@ -284,22 +486,896 @@ def _is_masking_strategy(strat: dict[str, Any] | None) -> bool:
 def _strategy_for_base_column(
     col_name: str,
     configured_cols_lower: Mapping[str, Mapping[str, Any]],
-) -> dict[str, Any] | None:
+    *,
+    source_table: str | None = None,
+    table_col_strategies: Mapping[str, Mapping[str, Mapping[str, Any]]] | None = None,
+    allow_column_fn: Callable[[str | None, str], bool] | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Resolve base column masking strategy and explicit source-bound allow flag."""
+    if source_table and allow_column_fn is not None:
+        if allow_column_fn(source_table, col_name):
+            return None, True
+
+    if source_table and table_col_strategies:
+        tbl_map = table_col_strategies.get(source_table.lower())
+        if isinstance(tbl_map, Mapping):
+            tbl_strat = tbl_map.get(col_name.lower())
+            if isinstance(tbl_strat, Mapping) and tbl_strat.get("kind"):
+                kind = str(tbl_strat.get("kind")).upper()
+                return (
+                    {
+                        "kind": kind,
+                        "strategy": str(
+                            tbl_strat.get("strategy")
+                            or ("range" if kind == "AMOUNT" else ("remark" if kind == "REMARK" else "pseudonym"))
+                        ),
+                        "detector": str(tbl_strat.get("detector") or f"dataset_column:{kind}"),
+                    },
+                    False,
+                )
+
     conf = configured_cols_lower.get(col_name.lower())
     if isinstance(conf, Mapping):
-        return {
-            "kind": str(conf.get("kind") or "SENSITIVE").upper(),
-            "strategy": str(conf.get("strategy") or "pseudonym"),
-            "detector": f"sql_alias:{col_name}",
-        }
+        kind = str(conf.get("kind") or "SENSITIVE").upper()
+        return (
+            {
+                "kind": kind,
+                "strategy": str(conf.get("strategy") or "pseudonym"),
+                "detector": f"sql_alias:{kind}",
+            },
+            False,
+        )
     auto_kind = detect_sensitive_column_kind(col_name)
     if auto_kind is not None:
-        return {
-            "kind": auto_kind,
-            "strategy": "range" if auto_kind == "AMOUNT" else "pseudonym",
-            "detector": f"sql_alias:{col_name}:{auto_kind}",
-        }
-    return None
+        return (
+            {
+                "kind": auto_kind,
+                "strategy": "range" if auto_kind == "AMOUNT" else "pseudonym",
+                "detector": f"sql_alias:{auto_kind}",
+            },
+            False,
+        )
+    return None, False
+
+
+def _unwrap_parens(node: sql_exp.Expression | None) -> sql_exp.Expression | None:
+    curr = node
+    while isinstance(curr, (sql_exp.Paren, sql_exp.Alias)):
+        curr = curr.this
+    return curr
+
+
+def _is_zero_one_or_null(node: sql_exp.Expression | None) -> bool:
+    val = _unwrap_parens(node)
+    if val is None or isinstance(val, sql_exp.Null):
+        return True
+    if isinstance(val, sql_exp.Literal) and not val.is_string:
+        return str(val.this) in {"0", "1"}
+    return False
+
+
+def _is_distinct_agg(node: sql_exp.Expression) -> bool:
+    if node.args.get("distinct"):
+        return True
+    return isinstance(getattr(node, "this", None), sql_exp.Distinct)
+
+
+def _is_simple_count_target(node: sql_exp.Expression | None) -> bool:
+    inner = _unwrap_parens(node)
+    if inner is None:
+        return False
+    return isinstance(inner, (sql_exp.Star, sql_exp.Column, sql_exp.Literal))
+
+
+def _is_pure_count_expr(node: sql_exp.Expression | None) -> bool:
+    """Allow strictly COUNT(*), non-DISTINCT COUNT(col), and 0/1/NULL SUM(CASE WHEN ...)."""
+    curr = _unwrap_parens(node)
+    if curr is None:
+        return False
+    if isinstance(curr, sql_exp.Filter):
+        curr = _unwrap_parens(curr.this)
+        if curr is None:
+            return False
+    if isinstance(curr, sql_exp.Count):
+        if _is_distinct_agg(curr):
+            return False
+        return _is_simple_count_target(curr.this)
+    if isinstance(curr, sql_exp.Sum):
+        if _is_distinct_agg(curr):
+            return False
+        case_node = _unwrap_parens(curr.this)
+        if not isinstance(case_node, sql_exp.Case):
+            return False
+        ifs = case_node.args.get("ifs") or []
+        if not ifs:
+            return False
+        for branch in ifs:
+            if not isinstance(branch, sql_exp.If):
+                return False
+            if not _is_zero_one_or_null(branch.args.get("true")):
+                return False
+        return _is_zero_one_or_null(case_node.args.get("default"))
+    if isinstance(curr, sql_exp.Coalesce):
+        if not _is_pure_count_expr(curr.this):
+            return False
+        extras = list(curr.expressions or [])
+        return bool(extras) and all(_is_zero_one_or_null(e) for e in extras)
+    if isinstance(curr, sql_exp.Cast):
+        to_type = curr.args.get("to")
+        type_str = str(getattr(to_type, "this", "") or "").upper()
+        if any(tok in type_str for tok in ("CHAR", "TEXT", "STR", "VAR")):
+            return False
+        return _is_pure_count_expr(curr.this)
+    return False
+
+
+def _resolve_column_in_scopes(
+    col_node: sql_exp.Column,
+    *,
+    local_sources: Mapping[str, _RelationScope],
+    ordered_sources: Sequence[_RelationScope],
+    outer_sources: Sequence[_RelationScope],
+    outer_named_sources: Mapping[str, _RelationScope],
+) -> tuple[_ColumnSlot | None, bool]:
+    tbl = (col_node.table or "").lower()
+    clow = (col_node.name or "").lower()
+    if tbl:
+        src = local_sources.get(tbl) or outer_named_sources.get(tbl)
+        if src is None or src.unresolved:
+            return None, False
+        slot = src.slot_by_name.get(clow)
+        if slot is None:
+            return None, False
+        return slot, True
+
+    matched_slots: list[_ColumnSlot] = []
+    for src_scope in ordered_sources:
+        if clow in src_scope.slot_by_name:
+            if src_scope.unresolved:
+                return None, False
+            matched_slots.append(src_scope.slot_by_name[clow])
+    if not matched_slots:
+        for src_scope in outer_sources:
+            if clow in src_scope.slot_by_name:
+                if src_scope.unresolved:
+                    return None, False
+                matched_slots.append(src_scope.slot_by_name[clow])
+    if not matched_slots:
+        return None, False
+    if len(matched_slots) == 1:
+        return matched_slots[0], True
+    merged_strat: dict[str, Any] | None = None
+    merged_sources: list[tuple[str, str]] = []
+    all_allowed = True
+    all_norm = True
+    any_unresolved = False
+    for s in matched_slots:
+        merged_strat = _merge_strategies(merged_strat, s.strategy)
+        merged_sources.extend(s.source_cols)
+        all_allowed = all_allowed and s.is_explicitly_allowed
+        all_norm = all_norm and s.is_normalized_col
+        any_unresolved = any_unresolved or s.is_unresolved
+    return (
+        _ColumnSlot(
+            name=col_node.name,
+            strategy=merged_strat,
+            source_cols=tuple(dict.fromkeys(merged_sources)),
+            is_unresolved=any_unresolved,
+            is_explicitly_allowed=all_allowed and merged_strat is None and not any_unresolved,
+            is_normalized_col=all_norm,
+        ),
+        True,
+    )
+
+
+def _is_normalized_column_expr(
+    expr: sql_exp.Expression | None,
+    *,
+    local_sources: Mapping[str, _RelationScope],
+    ordered_sources: Sequence[_RelationScope],
+    outer_sources: Sequence[_RelationScope],
+    outer_named_sources: Mapping[str, _RelationScope],
+) -> bool:
+    """Return True iff expr is a resolved non-literal column optionally wrapped in TRIM/UPPER/LOWER/COALESCE(..., '')/NULLIF(..., '')."""
+    curr = _unwrap_parens(expr)
+    if curr is None:
+        return False
+    if isinstance(curr, sql_exp.Column):
+        slot, found = _resolve_column_in_scopes(
+            curr,
+            local_sources=local_sources,
+            ordered_sources=ordered_sources,
+            outer_sources=outer_sources,
+            outer_named_sources=outer_named_sources,
+        )
+        return (
+            found
+            and slot is not None
+            and not slot.is_unresolved
+            and not slot.is_literal_only
+            and slot.is_normalized_col
+            and bool(slot.source_cols)
+        )
+    if isinstance(curr, (sql_exp.Upper, sql_exp.Lower)):
+        return _is_normalized_column_expr(
+            curr.this,
+            local_sources=local_sources,
+            ordered_sources=ordered_sources,
+            outer_sources=outer_sources,
+            outer_named_sources=outer_named_sources,
+        )
+    if isinstance(curr, sql_exp.Trim):
+        trim_chars = curr.args.get("expression")
+        if trim_chars is not None:
+            if not (isinstance(trim_chars, sql_exp.Literal) and trim_chars.is_string and str(trim_chars.this).strip() == ""):
+                return False
+        return _is_normalized_column_expr(
+            curr.this,
+            local_sources=local_sources,
+            ordered_sources=ordered_sources,
+            outer_sources=outer_sources,
+            outer_named_sources=outer_named_sources,
+        )
+    if isinstance(curr, sql_exp.Coalesce):
+        extras = list(curr.expressions or [])
+        if len(extras) != 1:
+            return False
+        fb = _unwrap_parens(extras[0])
+        if not (isinstance(fb, sql_exp.Null) or (isinstance(fb, sql_exp.Literal) and fb.is_string and fb.this == "")):
+            return False
+        return _is_normalized_column_expr(
+            curr.this,
+            local_sources=local_sources,
+            ordered_sources=ordered_sources,
+            outer_sources=outer_sources,
+            outer_named_sources=outer_named_sources,
+        )
+    if isinstance(curr, sql_exp.Nullif):
+        fb = _unwrap_parens(curr.args.get("expression"))
+        if not (isinstance(fb, sql_exp.Null) or (isinstance(fb, sql_exp.Literal) and fb.is_string and fb.this == "")):
+            return False
+        return _is_normalized_column_expr(
+            curr.this,
+            local_sources=local_sources,
+            ordered_sources=ordered_sources,
+            outer_sources=outer_sources,
+            outer_named_sources=outer_named_sources,
+        )
+    return False
+
+
+def _expr_touches_guarded_sensitive(
+    expr: sql_exp.Expression | None,
+    *,
+    local_sources: Mapping[str, _RelationScope],
+    ordered_sources: Sequence[_RelationScope],
+    outer_sources: Sequence[_RelationScope],
+    outer_named_sources: Mapping[str, _RelationScope],
+    outer_ctes: Mapping[str, _RelationScope],
+    configured_cols_lower: Mapping[str, Mapping[str, Any]],
+    base_table_schemas: Mapping[str, Sequence[str]],
+    table_col_strategies: Mapping[str, Mapping[str, Mapping[str, Any]]] | None,
+    allow_column_fn: Callable[[str | None, str], bool] | None,
+    dialect: str,
+) -> bool:
+    if expr is None:
+        return False
+    stack: list[sql_exp.Expression] = [expr]
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, (sql_exp.Subquery, sql_exp.Select, sql_exp.Union, sql_exp.Intersect, sql_exp.Except)):
+            sub_node = curr.this if isinstance(curr, sql_exp.Subquery) else curr
+            sub_scope = _analyze_sql_ast(
+                sub_node,
+                outer_ctes,
+                configured_cols_lower,
+                base_table_schemas,
+                dialect,
+                table_col_strategies=table_col_strategies,
+                allow_column_fn=allow_column_fn,
+                outer_sources=list(ordered_sources) + list(outer_sources),
+                outer_named_sources={**outer_named_sources, **local_sources},
+                validate_predicates=False,
+            )
+            if sub_scope.unresolved:
+                return True
+            for sub_slot in sub_scope.slots:
+                if sub_slot.is_unresolved:
+                    return True
+                if _is_masking_strategy(sub_slot.strategy):
+                    kind = str(sub_slot.strategy.get("kind") or "").upper()  # type: ignore[union-attr]
+                    if kind in _PREDICATE_GUARDED_KINDS:
+                        return True
+            continue
+        if isinstance(curr, sql_exp.Column):
+            slot, found = _resolve_column_in_scopes(
+                curr,
+                local_sources=local_sources,
+                ordered_sources=ordered_sources,
+                outer_sources=outer_sources,
+                outer_named_sources=outer_named_sources,
+            )
+            if not found or slot is None or slot.is_unresolved:
+                return True
+            if _is_masking_strategy(slot.strategy):
+                kind = str(slot.strategy.get("kind") or "").upper()  # type: ignore[union-attr]
+                if kind in _PREDICATE_GUARDED_KINDS:
+                    return True
+            continue
+        for child in curr.iter_expressions():
+            stack.append(child)
+    return False
+
+
+_PREDICATE_ANONYMOUS_FUNCS = frozenset(
+    {
+        "regexp_matches",
+        "regexp_like",
+        "regexp_full_match",
+        "regexp_ilike",
+        "starts_with",
+        "ends_with",
+        "contains",
+        "like",
+        "ilike",
+        "similar_to",
+    }
+)
+
+_VALUE_PREDICATE_NODES = (
+    sql_exp.EQ,
+    sql_exp.NEQ,
+    sql_exp.NullSafeEQ,
+    sql_exp.NullSafeNEQ,
+    sql_exp.LT,
+    sql_exp.LTE,
+    sql_exp.GT,
+    sql_exp.GTE,
+    sql_exp.Between,
+    sql_exp.In,
+    sql_exp.Like,
+    sql_exp.ILike,
+    sql_exp.Glob,
+    sql_exp.RegexpLike,
+    sql_exp.RegexpILike,
+    sql_exp.RegexpFullMatch,
+    sql_exp.SimilarTo,
+    sql_exp.Any,
+    sql_exp.All,
+    sql_exp.StartsWith,
+    sql_exp.EndsWith,
+    sql_exp.Contains,
+)
+
+
+def _validate_nested_predicates_in_expr(
+    expr: sql_exp.Expression | None,
+    *,
+    local_sources: Mapping[str, _RelationScope],
+    ordered_sources: Sequence[_RelationScope],
+    outer_sources: Sequence[_RelationScope],
+    outer_named_sources: Mapping[str, _RelationScope],
+    outer_ctes: Mapping[str, _RelationScope],
+    configured_cols_lower: Mapping[str, Mapping[str, Any]],
+    base_table_schemas: Mapping[str, Sequence[str]],
+    table_col_strategies: Mapping[str, Mapping[str, Mapping[str, Any]]] | None,
+    allow_column_fn: Callable[[str | None, str], bool] | None,
+    dialect: str,
+) -> None:
+    """Validate CASE WHEN / IF / FILTER / comparison predicates embedded inside non-WHERE expressions."""
+    if expr is None:
+        return
+    stack: list[sql_exp.Expression] = [expr]
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, (sql_exp.Subquery, sql_exp.Select, sql_exp.Union, sql_exp.Intersect, sql_exp.Except)):
+            # Nested Select/Subquery predicates are validated by _analyze_sql_ast(..., validate_predicates=True).
+            continue
+        if isinstance(curr, sql_exp.Case):
+            case_subject = curr.this
+            for branch in curr.args.get("ifs") or []:
+                if not isinstance(branch, sql_exp.If):
+                    continue
+                if case_subject is not None:
+                    syn_eq = sql_exp.EQ(this=case_subject, expression=branch.this)
+                    _validate_predicate_expr(
+                        syn_eq,
+                        local_sources=local_sources,
+                        ordered_sources=ordered_sources,
+                        outer_sources=outer_sources,
+                        outer_named_sources=outer_named_sources,
+                        outer_ctes=outer_ctes,
+                        configured_cols_lower=configured_cols_lower,
+                        base_table_schemas=base_table_schemas,
+                        table_col_strategies=table_col_strategies,
+                        allow_column_fn=allow_column_fn,
+                        dialect=dialect,
+                    )
+                else:
+                    _validate_predicate_expr(
+                        branch.this,
+                        local_sources=local_sources,
+                        ordered_sources=ordered_sources,
+                        outer_sources=outer_sources,
+                        outer_named_sources=outer_named_sources,
+                        outer_ctes=outer_ctes,
+                        configured_cols_lower=configured_cols_lower,
+                        base_table_schemas=base_table_schemas,
+                        table_col_strategies=table_col_strategies,
+                        allow_column_fn=allow_column_fn,
+                        dialect=dialect,
+                    )
+                _validate_nested_predicates_in_expr(
+                    branch.args.get("true"),
+                    local_sources=local_sources,
+                    ordered_sources=ordered_sources,
+                    outer_sources=outer_sources,
+                    outer_named_sources=outer_named_sources,
+                    outer_ctes=outer_ctes,
+                    configured_cols_lower=configured_cols_lower,
+                    base_table_schemas=base_table_schemas,
+                    table_col_strategies=table_col_strategies,
+                    allow_column_fn=allow_column_fn,
+                    dialect=dialect,
+                )
+            _validate_nested_predicates_in_expr(
+                curr.args.get("default"),
+                local_sources=local_sources,
+                ordered_sources=ordered_sources,
+                outer_sources=outer_sources,
+                outer_named_sources=outer_named_sources,
+                outer_ctes=outer_ctes,
+                configured_cols_lower=configured_cols_lower,
+                base_table_schemas=base_table_schemas,
+                table_col_strategies=table_col_strategies,
+                allow_column_fn=allow_column_fn,
+                dialect=dialect,
+            )
+            continue
+        if isinstance(curr, sql_exp.If):
+            _validate_predicate_expr(
+                curr.this,
+                local_sources=local_sources,
+                ordered_sources=ordered_sources,
+                outer_sources=outer_sources,
+                outer_named_sources=outer_named_sources,
+                outer_ctes=outer_ctes,
+                configured_cols_lower=configured_cols_lower,
+                base_table_schemas=base_table_schemas,
+                table_col_strategies=table_col_strategies,
+                allow_column_fn=allow_column_fn,
+                dialect=dialect,
+            )
+            _validate_nested_predicates_in_expr(
+                curr.args.get("true"),
+                local_sources=local_sources,
+                ordered_sources=ordered_sources,
+                outer_sources=outer_sources,
+                outer_named_sources=outer_named_sources,
+                outer_ctes=outer_ctes,
+                configured_cols_lower=configured_cols_lower,
+                base_table_schemas=base_table_schemas,
+                table_col_strategies=table_col_strategies,
+                allow_column_fn=allow_column_fn,
+                dialect=dialect,
+            )
+            _validate_nested_predicates_in_expr(
+                curr.args.get("false"),
+                local_sources=local_sources,
+                ordered_sources=ordered_sources,
+                outer_sources=outer_sources,
+                outer_named_sources=outer_named_sources,
+                outer_ctes=outer_ctes,
+                configured_cols_lower=configured_cols_lower,
+                base_table_schemas=base_table_schemas,
+                table_col_strategies=table_col_strategies,
+                allow_column_fn=allow_column_fn,
+                dialect=dialect,
+            )
+            continue
+        if isinstance(curr, sql_exp.Filter):
+            where_node = curr.args.get("expression")
+            if isinstance(where_node, sql_exp.Where):
+                _validate_predicate_expr(
+                    where_node.this,
+                    local_sources=local_sources,
+                    ordered_sources=ordered_sources,
+                    outer_sources=outer_sources,
+                    outer_named_sources=outer_named_sources,
+                    outer_ctes=outer_ctes,
+                    configured_cols_lower=configured_cols_lower,
+                    base_table_schemas=base_table_schemas,
+                    table_col_strategies=table_col_strategies,
+                    allow_column_fn=allow_column_fn,
+                    dialect=dialect,
+                )
+            _validate_nested_predicates_in_expr(
+                curr.this,
+                local_sources=local_sources,
+                ordered_sources=ordered_sources,
+                outer_sources=outer_sources,
+                outer_named_sources=outer_named_sources,
+                outer_ctes=outer_ctes,
+                configured_cols_lower=configured_cols_lower,
+                base_table_schemas=base_table_schemas,
+                table_col_strategies=table_col_strategies,
+                allow_column_fn=allow_column_fn,
+                dialect=dialect,
+            )
+            continue
+        if isinstance(curr, _VALUE_PREDICATE_NODES) or (
+            isinstance(curr, sql_exp.Anonymous)
+            and str(curr.name or "").strip().lower() in _PREDICATE_ANONYMOUS_FUNCS
+        ):
+            _validate_predicate_expr(
+                curr,
+                local_sources=local_sources,
+                ordered_sources=ordered_sources,
+                outer_sources=outer_sources,
+                outer_named_sources=outer_named_sources,
+                outer_ctes=outer_ctes,
+                configured_cols_lower=configured_cols_lower,
+                base_table_schemas=base_table_schemas,
+                table_col_strategies=table_col_strategies,
+                allow_column_fn=allow_column_fn,
+                dialect=dialect,
+            )
+            continue
+        for child in curr.iter_expressions():
+            stack.append(child)
+
+
+def _validate_predicate_expr(
+    cond: sql_exp.Expression | None,
+    *,
+    local_sources: Mapping[str, _RelationScope],
+    ordered_sources: Sequence[_RelationScope],
+    outer_sources: Sequence[_RelationScope],
+    outer_named_sources: Mapping[str, _RelationScope],
+    outer_ctes: Mapping[str, _RelationScope],
+    configured_cols_lower: Mapping[str, Mapping[str, Any]],
+    base_table_schemas: Mapping[str, Sequence[str]],
+    table_col_strategies: Mapping[str, Mapping[str, Mapping[str, Any]]] | None,
+    allow_column_fn: Callable[[str | None, str], bool] | None,
+    dialect: str,
+) -> None:
+    if cond is None:
+        return
+    curr = cond
+    while isinstance(curr, sql_exp.Paren):
+        curr = curr.this
+    if curr is None:
+        return
+
+    if isinstance(curr, (sql_exp.And, sql_exp.Or, sql_exp.Xor)):
+        _validate_predicate_expr(
+            curr.this,
+            local_sources=local_sources,
+            ordered_sources=ordered_sources,
+            outer_sources=outer_sources,
+            outer_named_sources=outer_named_sources,
+            outer_ctes=outer_ctes,
+            configured_cols_lower=configured_cols_lower,
+            base_table_schemas=base_table_schemas,
+            table_col_strategies=table_col_strategies,
+            allow_column_fn=allow_column_fn,
+            dialect=dialect,
+        )
+        _validate_predicate_expr(
+            curr.expression,
+            local_sources=local_sources,
+            ordered_sources=ordered_sources,
+            outer_sources=outer_sources,
+            outer_named_sources=outer_named_sources,
+            outer_ctes=outer_ctes,
+            configured_cols_lower=configured_cols_lower,
+            base_table_schemas=base_table_schemas,
+            table_col_strategies=table_col_strategies,
+            allow_column_fn=allow_column_fn,
+            dialect=dialect,
+        )
+        return
+
+    if isinstance(curr, sql_exp.Not):
+        _validate_predicate_expr(
+            curr.this,
+            local_sources=local_sources,
+            ordered_sources=ordered_sources,
+            outer_sources=outer_sources,
+            outer_named_sources=outer_named_sources,
+            outer_ctes=outer_ctes,
+            configured_cols_lower=configured_cols_lower,
+            base_table_schemas=base_table_schemas,
+            table_col_strategies=table_col_strategies,
+            allow_column_fn=allow_column_fn,
+            dialect=dialect,
+        )
+        return
+
+    if isinstance(curr, sql_exp.Is):
+        rhs = _unwrap_parens(curr.expression)
+        if isinstance(rhs, sql_exp.Null):
+            if _expr_touches_guarded_sensitive(
+                curr.this,
+                local_sources=local_sources,
+                ordered_sources=ordered_sources,
+                outer_sources=outer_sources,
+                outer_named_sources=outer_named_sources,
+                outer_ctes=outer_ctes,
+                configured_cols_lower=configured_cols_lower,
+                base_table_schemas=base_table_schemas,
+                table_col_strategies=table_col_strategies,
+                allow_column_fn=allow_column_fn,
+                dialect=dialect,
+            ):
+                if not _is_normalized_column_expr(
+                    curr.this,
+                    local_sources=local_sources,
+                    ordered_sources=ordered_sources,
+                    outer_sources=outer_sources,
+                    outer_named_sources=outer_named_sources,
+                ):
+                    raise SqlValidationError(_SENSITIVE_PREDICATE_ERROR_MSG)
+            return
+        if isinstance(rhs, sql_exp.Boolean):
+            _validate_predicate_expr(
+                curr.this,
+                local_sources=local_sources,
+                ordered_sources=ordered_sources,
+                outer_sources=outer_sources,
+                outer_named_sources=outer_named_sources,
+                outer_ctes=outer_ctes,
+                configured_cols_lower=configured_cols_lower,
+                base_table_schemas=base_table_schemas,
+                table_col_strategies=table_col_strategies,
+                allow_column_fn=allow_column_fn,
+                dialect=dialect,
+            )
+            return
+
+    if isinstance(curr, (sql_exp.EQ, sql_exp.NEQ, sql_exp.NullSafeEQ, sql_exp.NullSafeNEQ)):
+        touches_lhs = _expr_touches_guarded_sensitive(
+            curr.this,
+            local_sources=local_sources,
+            ordered_sources=ordered_sources,
+            outer_sources=outer_sources,
+            outer_named_sources=outer_named_sources,
+            outer_ctes=outer_ctes,
+            configured_cols_lower=configured_cols_lower,
+            base_table_schemas=base_table_schemas,
+            table_col_strategies=table_col_strategies,
+            allow_column_fn=allow_column_fn,
+            dialect=dialect,
+        )
+        touches_rhs = _expr_touches_guarded_sensitive(
+            curr.expression,
+            local_sources=local_sources,
+            ordered_sources=ordered_sources,
+            outer_sources=outer_sources,
+            outer_named_sources=outer_named_sources,
+            outer_ctes=outer_ctes,
+            configured_cols_lower=configured_cols_lower,
+            base_table_schemas=base_table_schemas,
+            table_col_strategies=table_col_strategies,
+            allow_column_fn=allow_column_fn,
+            dialect=dialect,
+        )
+        if touches_lhs or touches_rhs:
+            lhs_ok = _is_normalized_column_expr(
+                curr.this,
+                local_sources=local_sources,
+                ordered_sources=ordered_sources,
+                outer_sources=outer_sources,
+                outer_named_sources=outer_named_sources,
+            )
+            rhs_ok = _is_normalized_column_expr(
+                curr.expression,
+                local_sources=local_sources,
+                ordered_sources=ordered_sources,
+                outer_sources=outer_sources,
+                outer_named_sources=outer_named_sources,
+            )
+            if not (lhs_ok and rhs_ok):
+                raise SqlValidationError(_SENSITIVE_PREDICATE_ERROR_MSG)
+            return
+        _validate_nested_predicates_in_expr(
+            curr.this,
+            local_sources=local_sources,
+            ordered_sources=ordered_sources,
+            outer_sources=outer_sources,
+            outer_named_sources=outer_named_sources,
+            outer_ctes=outer_ctes,
+            configured_cols_lower=configured_cols_lower,
+            base_table_schemas=base_table_schemas,
+            table_col_strategies=table_col_strategies,
+            allow_column_fn=allow_column_fn,
+            dialect=dialect,
+        )
+        _validate_nested_predicates_in_expr(
+            curr.expression,
+            local_sources=local_sources,
+            ordered_sources=ordered_sources,
+            outer_sources=outer_sources,
+            outer_named_sources=outer_named_sources,
+            outer_ctes=outer_ctes,
+            configured_cols_lower=configured_cols_lower,
+            base_table_schemas=base_table_schemas,
+            table_col_strategies=table_col_strategies,
+            allow_column_fn=allow_column_fn,
+            dialect=dialect,
+        )
+        return
+
+    if _expr_touches_guarded_sensitive(
+        curr,
+        local_sources=local_sources,
+        ordered_sources=ordered_sources,
+        outer_sources=outer_sources,
+        outer_named_sources=outer_named_sources,
+        outer_ctes=outer_ctes,
+        configured_cols_lower=configured_cols_lower,
+        base_table_schemas=base_table_schemas,
+        table_col_strategies=table_col_strategies,
+        allow_column_fn=allow_column_fn,
+        dialect=dialect,
+    ):
+        raise SqlValidationError(_SENSITIVE_PREDICATE_ERROR_MSG)
+
+    _validate_nested_predicates_in_expr(
+        curr,
+        local_sources=local_sources,
+        ordered_sources=ordered_sources,
+        outer_sources=outer_sources,
+        outer_named_sources=outer_named_sources,
+        outer_ctes=outer_ctes,
+        configured_cols_lower=configured_cols_lower,
+        base_table_schemas=base_table_schemas,
+        table_col_strategies=table_col_strategies,
+        allow_column_fn=allow_column_fn,
+        dialect=dialect,
+    )
+
+
+def _eval_expr_slot(
+    expr_node: sql_exp.Expression,
+    out_name: str | None,
+    *,
+    local_sources: Mapping[str, _RelationScope],
+    ordered_sources: Sequence[_RelationScope],
+    star_slots: Sequence[_ColumnSlot],
+    outer_sources: Sequence[_RelationScope],
+    outer_named_sources: Mapping[str, _RelationScope],
+    has_base_tables: bool,
+    outer_ctes: Mapping[str, _RelationScope],
+    configured_cols_lower: Mapping[str, Mapping[str, Any]],
+    base_table_schemas: Mapping[str, Sequence[str]],
+    table_col_strategies: Mapping[str, Mapping[str, Mapping[str, Any]]] | None,
+    allow_column_fn: Callable[[str | None, str], bool] | None,
+    dialect: str,
+    validate_predicates: bool,
+) -> _ColumnSlot:
+    if _is_pure_count_expr(expr_node):
+        return _ColumnSlot(
+            name=out_name,
+            strategy={"skip": True},
+            is_pure_count=True,
+        )
+
+    merged_strat: dict[str, Any] | None = None
+    collected_sources: list[tuple[str, str]] = []
+    saw_column_or_subquery = False
+    unresolved = False
+    all_explicitly_allowed = True
+
+    is_norm_col = _is_normalized_column_expr(
+        expr_node,
+        local_sources=local_sources,
+        ordered_sources=ordered_sources,
+        outer_sources=outer_sources,
+        outer_named_sources=outer_named_sources,
+    )
+
+    stack: list[sql_exp.Expression] = [expr_node]
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, sql_exp.Star):
+            saw_column_or_subquery = True
+            if not star_slots:
+                unresolved = True
+            for s_slot in star_slots:
+                merged_strat = _merge_strategies(merged_strat, s_slot.strategy)
+                collected_sources.extend(s_slot.source_cols)
+                all_explicitly_allowed = all_explicitly_allowed and s_slot.is_explicitly_allowed
+                if s_slot.is_unresolved:
+                    unresolved = True
+            continue
+        if isinstance(curr, (sql_exp.Subquery, sql_exp.Select, sql_exp.Union, sql_exp.Intersect, sql_exp.Except)):
+            saw_column_or_subquery = True
+            sub_node = curr.this if isinstance(curr, sql_exp.Subquery) else curr
+            sub_scope = _analyze_sql_ast(
+                sub_node,
+                outer_ctes,
+                configured_cols_lower,
+                base_table_schemas,
+                dialect,
+                table_col_strategies=table_col_strategies,
+                allow_column_fn=allow_column_fn,
+                outer_sources=list(ordered_sources) + list(outer_sources),
+                outer_named_sources={**outer_named_sources, **local_sources},
+                validate_predicates=validate_predicates,
+            )
+            if sub_scope.unresolved or len(sub_scope.slots) != 1:
+                unresolved = True
+            for sub_slot in sub_scope.slots:
+                merged_strat = _merge_strategies(merged_strat, sub_slot.strategy)
+                collected_sources.extend(sub_slot.source_cols)
+                all_explicitly_allowed = all_explicitly_allowed and sub_slot.is_explicitly_allowed
+                if sub_slot.is_unresolved:
+                    unresolved = True
+            continue
+        if isinstance(curr, sql_exp.Column):
+            saw_column_or_subquery = True
+            cname = curr.name
+            slot, found = _resolve_column_in_scopes(
+                curr,
+                local_sources=local_sources,
+                ordered_sources=ordered_sources,
+                outer_sources=outer_sources,
+                outer_named_sources=outer_named_sources,
+            )
+            if found and slot is not None:
+                slot_kind = str((slot.strategy or {}).get("kind") or "SENSITIVE").upper()
+                st = (
+                    {**slot.strategy, "detector": slot.strategy.get("detector") or f"sql_cte_alias:{slot_kind}"}
+                    if _is_masking_strategy(slot.strategy)
+                    else slot.strategy
+                )
+                merged_strat = _merge_strategies(merged_strat, st)
+                collected_sources.extend(slot.source_cols)
+                all_explicitly_allowed = all_explicitly_allowed and slot.is_explicitly_allowed
+                if slot.is_unresolved:
+                    unresolved = True
+            else:
+                unresolved = True
+                all_explicitly_allowed = False
+                fallback_st, _ = _strategy_for_base_column(cname, configured_cols_lower)
+                merged_strat = _merge_strategies(merged_strat, fallback_st)
+            continue
+        for child in curr.iter_expressions():
+            stack.append(child)
+
+    if not saw_column_or_subquery:
+        return _ColumnSlot(
+            name=out_name,
+            strategy=None,
+            is_literal_only=True,
+            is_unresolved=False,
+            is_explicitly_allowed=False,
+            is_normalized_col=False,
+        )
+
+    if unresolved:
+        merged_strat = _merge_strategies(
+            merged_strat,
+            {
+                "kind": "SENSITIVE",
+                "strategy": "pseudonym",
+                "detector": "fail_closed:unresolved_source",
+                "fail_closed": True,
+            },
+        )
+        all_explicitly_allowed = False
+
+    return _ColumnSlot(
+        name=out_name,
+        strategy=merged_strat,
+        is_pure_count=False,
+        source_cols=tuple(dict.fromkeys(collected_sources)),
+        is_literal_only=False,
+        is_unresolved=unresolved,
+        is_explicitly_allowed=all_explicitly_allowed and merged_strat is None and not unresolved and bool(collected_sources),
+        is_normalized_col=is_norm_col and not unresolved,
+    )
 
 
 def _expr_strategy(
@@ -313,52 +1389,23 @@ def _expr_strategy(
     base_table_schemas: Mapping[str, Sequence[str]],
     dialect: str,
 ) -> dict[str, Any] | None:
-    if isinstance(expr_node, sql_exp.Count) and isinstance(expr_node.this, sql_exp.Star):
-        return {"skip": True}
-
-    # Walk expression AST without crossing into nested Subquery/Select nodes; analyze those recursively.
-    stack: list[sql_exp.Expression] = [expr_node]
-    while stack:
-        curr = stack.pop()
-        if isinstance(curr, sql_exp.Subquery):
-            sub_scope = _analyze_sql_ast(curr.this, outer_ctes, configured_cols_lower, base_table_schemas, dialect)
-            if sub_scope.columns and _is_masking_strategy(sub_scope.columns[0][1]):
-                return sub_scope.columns[0][1]
-            continue
-        if isinstance(curr, (sql_exp.Select, sql_exp.Union, sql_exp.Intersect, sql_exp.Except)):
-            sub_scope = _analyze_sql_ast(curr, outer_ctes, configured_cols_lower, base_table_schemas, dialect)
-            if sub_scope.columns and _is_masking_strategy(sub_scope.columns[0][1]):
-                return sub_scope.columns[0][1]
-            continue
-        if isinstance(curr, sql_exp.Column):
-            tbl = (curr.table or "").lower()
-            cname = curr.name
-            clow = cname.lower()
-            if tbl:
-                if tbl in local_sources:
-                    st = local_sources[tbl].by_name.get(clow)
-                    if _is_masking_strategy(st):
-                        return {**st, "detector": f"sql_cte_alias:{cname}"}  # type: ignore[arg-type]
-                else:
-                    st = _strategy_for_base_column(cname, configured_cols_lower)
-                    if st is not None:
-                        return st
-            else:
-                matched_in_source = False
-                for src_scope in ordered_sources:
-                    if clow in src_scope.by_name:
-                        matched_in_source = True
-                        st = src_scope.by_name[clow]
-                        if _is_masking_strategy(st):
-                            return {**st, "detector": f"sql_cte_alias:{cname}"}  # type: ignore[arg-type]
-                if not matched_in_source or has_base_tables:
-                    st = _strategy_for_base_column(cname, configured_cols_lower)
-                    if st is not None:
-                        return st
-            continue
-        for child in curr.iter_expressions():
-            stack.append(child)
-    return None
+    return _eval_expr_slot(
+        expr_node,
+        None,
+        local_sources=local_sources,
+        ordered_sources=ordered_sources,
+        star_slots=(),
+        outer_sources=(),
+        outer_named_sources={},
+        has_base_tables=has_base_tables,
+        outer_ctes=outer_ctes,
+        configured_cols_lower=configured_cols_lower,
+        base_table_schemas=base_table_schemas,
+        table_col_strategies=None,
+        allow_column_fn=None,
+        dialect=dialect,
+        validate_predicates=False,
+    ).strategy
 
 
 def _analyze_sql_ast(
@@ -367,11 +1414,28 @@ def _analyze_sql_ast(
     configured_cols_lower: Mapping[str, Mapping[str, Any]],
     base_table_schemas: Mapping[str, Sequence[str]],
     dialect: str = "postgres",
+    *,
+    table_col_strategies: Mapping[str, Mapping[str, Mapping[str, Any]]] | None = None,
+    allow_column_fn: Callable[[str | None, str], bool] | None = None,
+    outer_sources: Sequence[_RelationScope] = (),
+    outer_named_sources: Mapping[str, _RelationScope] | None = None,
+    validate_predicates: bool = False,
 ) -> _RelationScope:
     if node is None:
-        return _RelationScope(columns=[])
+        return _RelationScope(columns=[], unresolved=True)
     if isinstance(node, sql_exp.Subquery):
-        return _analyze_sql_ast(node.this, outer_ctes, configured_cols_lower, base_table_schemas, dialect)
+        return _analyze_sql_ast(
+            node.this,
+            outer_ctes,
+            configured_cols_lower,
+            base_table_schemas,
+            dialect,
+            table_col_strategies=table_col_strategies,
+            allow_column_fn=allow_column_fn,
+            outer_sources=outer_sources,
+            outer_named_sources=outer_named_sources,
+            validate_predicates=validate_predicates,
+        )
 
     ctes = dict(outer_ctes)
     with_clause = node.args.get("with_")
@@ -379,71 +1443,167 @@ def _analyze_sql_ast(
         for cte in with_clause.expressions:
             if not isinstance(cte, sql_exp.CTE):
                 continue
-            cte_scope = _analyze_sql_ast(cte.this, ctes, configured_cols_lower, base_table_schemas, dialect)
+            cte_scope = _analyze_sql_ast(
+                cte.this,
+                ctes,
+                configured_cols_lower,
+                base_table_schemas,
+                dialect,
+                table_col_strategies=table_col_strategies,
+                allow_column_fn=allow_column_fn,
+                outer_sources=outer_sources,
+                outer_named_sources=outer_named_sources,
+                validate_predicates=validate_predicates,
+            )
             alias_cols = [
                 c if isinstance(c, str) else str(getattr(c, "name", "") or "")
                 for c in (cte.alias_column_names or [])
             ]
             alias_cols = [c for c in alias_cols if c]
             if alias_cols:
-                relabeled: list[tuple[str | None, dict[str, Any] | None]] = []
-                for idx, (orig_name, strat) in enumerate(cte_scope.columns):
-                    col_name = alias_cols[idx] if idx < len(alias_cols) else orig_name
-                    relabeled.append((col_name, strat))
-                cte_scope = _RelationScope(columns=relabeled)
+                relabeled_slots = [
+                    _ColumnSlot(
+                        name=alias_cols[idx] if idx < len(alias_cols) else slot.name,
+                        strategy=slot.strategy,
+                        is_pure_count=slot.is_pure_count,
+                        source_cols=slot.source_cols,
+                        is_literal_only=slot.is_literal_only,
+                        is_unresolved=slot.is_unresolved,
+                        is_explicitly_allowed=slot.is_explicitly_allowed,
+                        is_normalized_col=slot.is_normalized_col,
+                    )
+                    for idx, slot in enumerate(cte_scope.slots)
+                ]
+                cte_scope = _RelationScope(
+                    columns=[(s.name, s.strategy) for s in relabeled_slots],
+                    slots=relabeled_slots,
+                    unresolved=cte_scope.unresolved,
+                )
             cte_alias = (cte.alias or "").lower()
             if cte_alias:
                 ctes[cte_alias] = cte_scope
 
     if isinstance(node, (sql_exp.Union, sql_exp.Intersect, sql_exp.Except)):
-        left_scope = _analyze_sql_ast(node.this, ctes, configured_cols_lower, base_table_schemas, dialect)
-        right_scope = _analyze_sql_ast(node.expression, ctes, configured_cols_lower, base_table_schemas, dialect)
-        max_len = max(len(left_scope.columns), len(right_scope.columns))
-        merged: list[tuple[str | None, dict[str, Any] | None]] = []
+        left_scope = _analyze_sql_ast(
+            node.this,
+            ctes,
+            configured_cols_lower,
+            base_table_schemas,
+            dialect,
+            table_col_strategies=table_col_strategies,
+            allow_column_fn=allow_column_fn,
+            outer_sources=outer_sources,
+            outer_named_sources=outer_named_sources,
+            validate_predicates=validate_predicates,
+        )
+        right_scope = _analyze_sql_ast(
+            node.expression,
+            ctes,
+            configured_cols_lower,
+            base_table_schemas,
+            dialect,
+            table_col_strategies=table_col_strategies,
+            allow_column_fn=allow_column_fn,
+            outer_sources=outer_sources,
+            outer_named_sources=outer_named_sources,
+            validate_predicates=validate_predicates,
+        )
+        max_len = max(len(left_scope.slots), len(right_scope.slots))
+        merged_slots: list[_ColumnSlot] = []
         for idx in range(max_len):
-            l_name, l_st = left_scope.columns[idx] if idx < len(left_scope.columns) else (None, None)
-            r_name, r_st = right_scope.columns[idx] if idx < len(right_scope.columns) else (None, None)
-            out_name = l_name or r_name
-            if _is_masking_strategy(l_st):
-                out_st = l_st
-            elif _is_masking_strategy(r_st):
-                out_st = r_st
-            elif isinstance(l_st, dict) and l_st.get("skip") and isinstance(r_st, dict) and r_st.get("skip"):
-                out_st = {"skip": True}
-            else:
-                out_st = None
-            merged.append((out_name, out_st))
-        return _RelationScope(columns=merged)
+            l_slot = left_scope.slots[idx] if idx < len(left_scope.slots) else _ColumnSlot(name=None, is_unresolved=True)
+            r_slot = right_scope.slots[idx] if idx < len(right_scope.slots) else _ColumnSlot(name=None, is_unresolved=True)
+            out_name = l_slot.name or r_slot.name
+            out_unres = l_slot.is_unresolved or r_slot.is_unresolved
+            if l_slot.is_pure_count and r_slot.is_pure_count:
+                merged_slots.append(_ColumnSlot(name=out_name, strategy={"skip": True}, is_pure_count=True))
+                continue
+            out_strat = _merge_strategies(l_slot.strategy, r_slot.strategy)
+            if out_unres:
+                out_strat = _merge_strategies(
+                    out_strat,
+                    {
+                        "kind": "SENSITIVE",
+                        "strategy": "pseudonym",
+                        "detector": "fail_closed:unresolved_union",
+                        "fail_closed": True,
+                    },
+                )
+            merged_slots.append(
+                _ColumnSlot(
+                    name=out_name,
+                    strategy=out_strat,
+                    is_pure_count=False,
+                    source_cols=tuple(dict.fromkeys(l_slot.source_cols + r_slot.source_cols)),
+                    is_literal_only=l_slot.is_literal_only and r_slot.is_literal_only,
+                    is_unresolved=out_unres,
+                    is_explicitly_allowed=(
+                        l_slot.is_explicitly_allowed
+                        and r_slot.is_explicitly_allowed
+                        and out_strat is None
+                        and not out_unres
+                    ),
+                    is_normalized_col=l_slot.is_normalized_col and r_slot.is_normalized_col and not out_unres,
+                )
+            )
+        return _RelationScope(
+            columns=[(s.name, s.strategy) for s in merged_slots],
+            slots=merged_slots,
+            unresolved=left_scope.unresolved or right_scope.unresolved,
+        )
 
     if not isinstance(node, sql_exp.Select):
-        return _RelationScope(columns=[])
+        return _RelationScope(columns=[], unresolved=True)
 
     local_sources: dict[str, _RelationScope] = {}
     ordered_sources: list[_RelationScope] = []
-    star_columns: list[tuple[str | None, dict[str, Any] | None]] = []
+    star_slots: list[_ColumnSlot] = []
     has_base_tables = False
+    unresolved_source = False
 
     def _resolve_source_item(item: sql_exp.Expression | None) -> _RelationScope | None:
-        nonlocal has_base_tables
+        nonlocal has_base_tables, unresolved_source
         if item is None:
             return None
         if isinstance(item, sql_exp.Subquery):
-            sub_scope = _analyze_sql_ast(item.this, ctes, configured_cols_lower, base_table_schemas, dialect)
+            sub_scope = _analyze_sql_ast(
+                item.this,
+                ctes,
+                configured_cols_lower,
+                base_table_schemas,
+                dialect,
+                table_col_strategies=table_col_strategies,
+                allow_column_fn=allow_column_fn,
+                outer_sources=outer_sources,
+                outer_named_sources=outer_named_sources,
+                validate_predicates=validate_predicates,
+            )
             sub_alias_cols = [
                 c if isinstance(c, str) else str(getattr(c, "name", "") or "")
                 for c in (item.alias_column_names or [])
             ]
             sub_alias_cols = [c for c in sub_alias_cols if c]
             if sub_alias_cols:
+                relabeled_sub = [
+                    _ColumnSlot(
+                        name=sub_alias_cols[idx] if idx < len(sub_alias_cols) else slot.name,
+                        strategy=slot.strategy,
+                        is_pure_count=slot.is_pure_count,
+                        source_cols=slot.source_cols,
+                        is_literal_only=slot.is_literal_only,
+                        is_unresolved=slot.is_unresolved,
+                        is_explicitly_allowed=slot.is_explicitly_allowed,
+                        is_normalized_col=slot.is_normalized_col,
+                    )
+                    for idx, slot in enumerate(sub_scope.slots)
+                ]
                 sub_scope = _RelationScope(
-                    columns=[
-                        (
-                            sub_alias_cols[idx] if idx < len(sub_alias_cols) else orig_name,
-                            strat,
-                        )
-                        for idx, (orig_name, strat) in enumerate(sub_scope.columns)
-                    ]
+                    columns=[(s.name, s.strategy) for s in relabeled_sub],
+                    slots=relabeled_sub,
+                    unresolved=sub_scope.unresolved,
                 )
+            if sub_scope.unresolved:
+                unresolved_source = True
             alias = (item.alias or "").lower()
             if alias:
                 local_sources[alias] = sub_scope
@@ -451,45 +1611,72 @@ def _analyze_sql_ast(
             return sub_scope
         if isinstance(item, sql_exp.Table):
             tname = (item.name or "").lower()
+            db_name = (item.db or "").lower()
+            full_tname = f"{db_name}.{tname}" if db_name else tname
             alias = (item.alias or item.name or "").lower()
-            if tname in ctes:
+            if not db_name and tname in ctes:
                 scope = ctes[tname]
+                if scope.unresolved:
+                    unresolved_source = True
                 if alias:
                     local_sources[alias] = scope
                 ordered_sources.append(scope)
                 return scope
             has_base_tables = True
-            schema_cols = base_table_schemas.get(tname)
+            schema_cols = base_table_schemas.get(full_tname) or base_table_schemas.get(tname)
             if schema_cols:
                 tbl_alias_cols = [
                     c if isinstance(c, str) else str(getattr(c, "name", "") or "")
                     for c in (item.alias_column_names or [])
                 ]
                 tbl_alias_cols = [c for c in tbl_alias_cols if c]
-                base_scope = _RelationScope(
-                    columns=[
-                        (
-                            tbl_alias_cols[idx] if idx < len(tbl_alias_cols) else cname,
-                            _strategy_for_base_column(cname, configured_cols_lower),
+                base_slots: list[_ColumnSlot] = []
+                for idx, cname in enumerate(schema_cols):
+                    strat, allowed = _strategy_for_base_column(
+                        cname,
+                        configured_cols_lower,
+                        source_table=tname,
+                        table_col_strategies=table_col_strategies,
+                        allow_column_fn=allow_column_fn,
+                    )
+                    base_slots.append(
+                        _ColumnSlot(
+                            name=tbl_alias_cols[idx] if idx < len(tbl_alias_cols) else cname,
+                            strategy=strat,
+                            is_pure_count=False,
+                            source_cols=((tname, cname.lower()),),
+                            is_literal_only=False,
+                            is_unresolved=False,
+                            is_explicitly_allowed=allowed,
+                            is_normalized_col=True,
                         )
-                        for idx, cname in enumerate(schema_cols)
-                    ]
+                    )
+                base_scope = _RelationScope(
+                    columns=[(s.name, s.strategy) for s in base_slots],
+                    slots=base_slots,
+                    unresolved=False,
                 )
                 if alias:
                     local_sources[alias] = base_scope
                 ordered_sources.append(base_scope)
                 return base_scope
+            unresolved_source = True
+            return None
+        unresolved_source = True
         return None
 
     from_clause = node.args.get("from_")
     if isinstance(from_clause, sql_exp.From):
         from_scope = _resolve_source_item(from_clause.this)
         if from_scope is not None:
-            star_columns.extend(from_scope.columns)
+            star_slots.extend(from_scope.slots)
 
+    join_on_exprs: list[sql_exp.Expression] = []
     for join in node.args.get("joins") or []:
         if not isinstance(join, sql_exp.Join):
             continue
+        if join.args.get("on") is not None:
+            join_on_exprs.append(join.args["on"])
         right_scope = _resolve_source_item(join.this)
         if right_scope is None:
             continue
@@ -503,21 +1690,28 @@ def _analyze_sql_ast(
             dedup_set = (
                 set(using_names)
                 if using_names
-                else {c.lower() for c, _ in star_columns if c}
+                else {s.name.lower() for s in star_slots if s.name}
             )
-            # Merge masking strategy from right-side joined columns onto the coalesced left column.
-            updated_left: list[tuple[str | None, dict[str, Any] | None]] = []
-            for lname, lstrat in star_columns:
-                llow = (lname or "").lower()
-                if llow in dedup_set and not _is_masking_strategy(lstrat):
-                    rstrat = right_scope.by_name.get(llow)
-                    if _is_masking_strategy(rstrat):
-                        lstrat = rstrat
-                updated_left.append((lname, lstrat))
+            updated_left: list[_ColumnSlot] = []
+            for lslot in star_slots:
+                llow = (lslot.name or "").lower()
+                if llow in dedup_set and not _is_masking_strategy(lslot.strategy):
+                    rslot = right_scope.slot_by_name.get(llow)
+                    if rslot is not None and _is_masking_strategy(rslot.strategy):
+                        lslot = _ColumnSlot(
+                            name=lslot.name,
+                            strategy=rslot.strategy,
+                            is_pure_count=False,
+                            source_cols=tuple(dict.fromkeys(lslot.source_cols + rslot.source_cols)),
+                            is_unresolved=lslot.is_unresolved or rslot.is_unresolved,
+                            is_explicitly_allowed=lslot.is_explicitly_allowed and rslot.is_explicitly_allowed,
+                            is_normalized_col=lslot.is_normalized_col and rslot.is_normalized_col,
+                        )
+                updated_left.append(lslot)
             right_remaining = [
-                (rname, rstrat)
-                for rname, rstrat in right_scope.columns
-                if (rname or "").lower() not in dedup_set
+                rslot
+                for rslot in right_scope.slots
+                if (rslot.name or "").lower() not in dedup_set
             ]
             if dialect in {"postgres", "postgresql"}:
                 if using_names:
@@ -525,70 +1719,134 @@ def _analyze_sql_ast(
                     coalesced = [
                         item
                         for item in updated_left
-                        if (item[0] or "").lower() in using_order
+                        if (item.name or "").lower() in using_order
                     ]
-                    coalesced.sort(key=lambda item: using_order[(item[0] or "").lower()])
+                    coalesced.sort(key=lambda item: using_order[(item.name or "").lower()])
                     left_remaining = [
                         item
                         for item in updated_left
-                        if (item[0] or "").lower() not in using_order
+                        if (item.name or "").lower() not in using_order
                     ]
                 else:
-                    # PostgreSQL NATURAL JOIN: common columns first in left-table order.
-                    right_names = {(rname or "").lower() for rname, _ in right_scope.columns if rname}
+                    right_names = {(s.name or "").lower() for s in right_scope.slots if s.name}
                     coalesced = [
                         item
                         for item in updated_left
-                        if (item[0] or "").lower() in right_names
+                        if (item.name or "").lower() in right_names
                     ]
                     left_remaining = [
                         item
                         for item in updated_left
-                        if (item[0] or "").lower() not in right_names
+                        if (item.name or "").lower() not in right_names
                     ]
-                star_columns = coalesced + left_remaining + right_remaining
+                star_slots = coalesced + left_remaining + right_remaining
             elif dialect == "mysql":
-                # MySQL 8.4: INNER/LEFT emits coalesced cols first in left-table order (+ left_rem + right_rem);
-                # RIGHT JOIN rewrites to t2 LEFT JOIN t1 -> coalesced cols in right-table order (+ right_rem + left_rem).
-                left_names = {(lname or "").lower() for lname, _ in updated_left if lname}
-                right_names = {(rname or "").lower() for rname, _ in right_scope.columns if rname}
+                left_names = {(s.name or "").lower() for s in updated_left if s.name}
+                right_names = {(s.name or "").lower() for s in right_scope.slots if s.name}
                 coalesced_set = set(using_names) if using_names else (left_names & right_names)
                 left_remaining = [
                     item
                     for item in updated_left
-                    if (item[0] or "").lower() not in coalesced_set
+                    if (item.name or "").lower() not in coalesced_set
                 ]
                 if str(join.args.get("side") or "").upper() == "RIGHT":
-                    left_by_low = {(lname or "").lower(): lstrat for lname, lstrat in updated_left if lname}
-                    coalesced_right: list[tuple[str | None, dict[str, Any] | None]] = []
-                    for rname, rstrat in right_scope.columns:
-                        rlow = (rname or "").lower()
+                    left_by_low = {(s.name or "").lower(): s for s in updated_left if s.name}
+                    coalesced_right: list[_ColumnSlot] = []
+                    for rslot in right_scope.slots:
+                        rlow = (rslot.name or "").lower()
                         if rlow in coalesced_set:
-                            merged_strat = rstrat if _is_masking_strategy(rstrat) else left_by_low.get(rlow)
-                            coalesced_right.append((rname, merged_strat))
-                    star_columns = coalesced_right + right_remaining + left_remaining
+                            lslot = left_by_low.get(rlow)
+                            merged_strat = _merge_strategies(rslot.strategy, lslot.strategy if lslot else None)
+                            coalesced_right.append(
+                                _ColumnSlot(
+                                    name=rslot.name,
+                                    strategy=merged_strat,
+                                    source_cols=tuple(dict.fromkeys(rslot.source_cols + (lslot.source_cols if lslot else ()))),
+                                    is_unresolved=rslot.is_unresolved or (lslot.is_unresolved if lslot else False),
+                                    is_explicitly_allowed=(
+                                        rslot.is_explicitly_allowed
+                                        and (lslot.is_explicitly_allowed if lslot else True)
+                                        and merged_strat is None
+                                    ),
+                                    is_normalized_col=rslot.is_normalized_col and (lslot.is_normalized_col if lslot else True),
+                                )
+                            )
+                    star_slots = coalesced_right + right_remaining + left_remaining
                 else:
                     coalesced = [
                         item
                         for item in updated_left
-                        if (item[0] or "").lower() in coalesced_set
+                        if (item.name or "").lower() in coalesced_set
                     ]
-                    star_columns = coalesced + left_remaining + right_remaining
+                    star_slots = coalesced + left_remaining + right_remaining
             else:
-                # SQLite: preserve left-table order and omit duplicate right-side coalesced columns.
-                star_columns = updated_left + right_remaining
+                star_slots = updated_left + right_remaining
         else:
-            star_columns.extend(right_scope.columns)
+            star_slots.extend(right_scope.slots)
 
-    out_columns: list[tuple[str | None, dict[str, Any] | None]] = []
+    eff_outer_named = {**(outer_named_sources or {})}
+    if validate_predicates:
+        for on_expr in join_on_exprs:
+            _validate_predicate_expr(
+                on_expr,
+                local_sources=local_sources,
+                ordered_sources=ordered_sources,
+                outer_sources=outer_sources,
+                outer_named_sources=eff_outer_named,
+                outer_ctes=ctes,
+                configured_cols_lower=configured_cols_lower,
+                base_table_schemas=base_table_schemas,
+                table_col_strategies=table_col_strategies,
+                allow_column_fn=allow_column_fn,
+                dialect=dialect,
+            )
+        for clause_key in ("where", "having", "qualify"):
+            clause_node = node.args.get(clause_key)
+            if clause_node is not None:
+                _validate_predicate_expr(
+                    getattr(clause_node, "this", clause_node),
+                    local_sources=local_sources,
+                    ordered_sources=ordered_sources,
+                    outer_sources=outer_sources,
+                    outer_named_sources=eff_outer_named,
+                    outer_ctes=ctes,
+                    configured_cols_lower=configured_cols_lower,
+                    base_table_schemas=base_table_schemas,
+                    table_col_strategies=table_col_strategies,
+                    allow_column_fn=allow_column_fn,
+                    dialect=dialect,
+                )
+        for extra_clause in ("group", "order"):
+            clause_node = node.args.get(extra_clause)
+            if clause_node is not None:
+                for expr_item in getattr(clause_node, "expressions", []) or []:
+                    _validate_nested_predicates_in_expr(
+                        expr_item,
+                        local_sources=local_sources,
+                        ordered_sources=ordered_sources,
+                        outer_sources=outer_sources,
+                        outer_named_sources=eff_outer_named,
+                        outer_ctes=ctes,
+                        configured_cols_lower=configured_cols_lower,
+                        base_table_schemas=base_table_schemas,
+                        table_col_strategies=table_col_strategies,
+                        allow_column_fn=allow_column_fn,
+                        dialect=dialect,
+                    )
+
+    out_slots: list[_ColumnSlot] = []
     for proj in node.expressions:
         if isinstance(proj, sql_exp.Star):
-            out_columns.extend(star_columns)
+            if unresolved_source or not star_slots:
+                unresolved_source = True
+            out_slots.extend(star_slots)
             continue
         if isinstance(proj, sql_exp.Column) and isinstance(proj.this, sql_exp.Star):
             tbl = (proj.table or "").lower()
-            if tbl in local_sources:
-                out_columns.extend(local_sources[tbl].columns)
+            if tbl in local_sources and not local_sources[tbl].unresolved:
+                out_slots.extend(local_sources[tbl].slots)
+            else:
+                unresolved_source = True
             continue
         if isinstance(proj, sql_exp.Alias):
             out_name: str | None = proj.alias or None
@@ -596,19 +1854,46 @@ def _analyze_sql_ast(
         else:
             out_name = proj.alias_or_name or None
             inner = proj
-        strat = _expr_strategy(
+
+        if validate_predicates:
+            _validate_nested_predicates_in_expr(
+                inner,
+                local_sources=local_sources,
+                ordered_sources=ordered_sources,
+                outer_sources=outer_sources,
+                outer_named_sources=eff_outer_named,
+                outer_ctes=ctes,
+                configured_cols_lower=configured_cols_lower,
+                base_table_schemas=base_table_schemas,
+                table_col_strategies=table_col_strategies,
+                allow_column_fn=allow_column_fn,
+                dialect=dialect,
+            )
+
+        slot = _eval_expr_slot(
             inner,
+            out_name,
             local_sources=local_sources,
             ordered_sources=ordered_sources,
+            star_slots=star_slots,
+            outer_sources=outer_sources,
+            outer_named_sources=eff_outer_named,
             has_base_tables=has_base_tables,
             outer_ctes=ctes,
             configured_cols_lower=configured_cols_lower,
             base_table_schemas=base_table_schemas,
+            table_col_strategies=table_col_strategies,
+            allow_column_fn=allow_column_fn,
             dialect=dialect,
+            validate_predicates=validate_predicates,
         )
-        out_columns.append((out_name, strat))
+        out_slots.append(slot)
 
-    return _RelationScope(columns=out_columns)
+    return _RelationScope(
+        columns=[(s.name, s.strategy) for s in out_slots],
+        slots=out_slots,
+        unresolved=unresolved_source,
+    )
 
 
 def _quote_table_for_dialect(db: str, table: str, dialect: str) -> str:
@@ -626,8 +1911,10 @@ def _probe_base_table_schemas_for_stars(
     conn: Any,
     sql: str,
     cfg: Any,
+    *,
+    all_tables: bool = False,
 ) -> dict[str, list[str]]:
-    """When SQL contains SELECT * / t.*, resolve referenced base tables' ordinal column lists via the open read-only conn."""
+    """Resolve referenced base tables' ordinal column lists via the open read-only connection."""
     dialect_raw = str(getattr(cfg, "dialect", "") or "").strip().lower()
     sqlglot_dialect = {
         "postgres": "postgres",
@@ -647,7 +1934,7 @@ def _probe_base_table_schemas_for_stars(
         ast = sqlglot.parse_one(sanitized_sql, read=sqlglot_dialect)
     except Exception:
         return {}
-    if ast.find(sql_exp.Star) is None:
+    if not all_tables and ast.find(sql_exp.Star) is None:
         return {}
 
     cte_names = {
@@ -658,21 +1945,161 @@ def _probe_base_table_schemas_for_stars(
     schemas: dict[str, list[str]] = {}
     for tbl in ast.find_all(sql_exp.Table):
         tname = (tbl.name or "").strip()
-        if not tname or tname.lower() in cte_names or tname.lower() in schemas:
+        if not tname or tname.lower() in cte_names:
             continue
         db_name = (tbl.db or "").strip()
+        key_full = f"{db_name.lower()}.{tname.lower()}" if db_name else tname.lower()
+        if key_full in schemas and tname.lower() in schemas:
+            continue
         probe_sql = f"SELECT * FROM {_quote_table_for_dialect(db_name, tname, sqlglot_dialect)} WHERE 1 = 0"
         cur = conn.cursor()
         try:
             cur.execute(probe_sql)
             cols = [str(desc[0]) for desc in (cur.description or [])]
             if cols:
-                schemas[tname.lower()] = cols
+                schemas.setdefault(tname.lower(), cols)
+                if db_name:
+                    schemas[key_full] = cols
         except Exception:
             continue
         finally:
             cur.close()
     return schemas
+
+
+def _build_configured_cols_lower(cfg: Any, rules_dict: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    configured_cols_lower: dict[str, Mapping[str, Any]] = {}
+    for k, v in (getattr(cfg, "masking_columns", {}) or {}).items():
+        if isinstance(v, Mapping):
+            configured_cols_lower[str(k).lower()] = v
+    if isinstance(rules_dict.get("columns"), Mapping):
+        for k, v in rules_dict["columns"].items():
+            if isinstance(v, Mapping):
+                configured_cols_lower.setdefault(str(k).lower(), v)
+    return configured_cols_lower
+
+
+def _parse_sqlglot_ast(sql: str, cfg: Any) -> tuple[sql_exp.Expression | None, str]:
+    dialect_raw = str(getattr(cfg, "dialect", "") or "").strip().lower()
+    sqlglot_dialect = {
+        "postgres": "postgres",
+        "postgresql": "postgres",
+        "mysql": "mysql",
+        "sqlite": "sqlite",
+        "duckdb": "duckdb",
+    }.get(dialect_raw, "postgres")
+    try:
+        return sqlglot.parse_one(sql, read=sqlglot_dialect), sqlglot_dialect
+    except Exception:
+        return None, sqlglot_dialect
+
+
+def _normalize_schema_maps(
+    base_table_schemas: Mapping[str, Sequence[str]] | None,
+    table_col_strategies: Mapping[str, Mapping[str, Mapping[str, Any]]] | None,
+) -> tuple[dict[str, Sequence[str]], dict[str, dict[str, Mapping[str, Any]]] | None]:
+    norm_schemas = {str(k).lower(): v for k, v in (base_table_schemas or {}).items()}
+    norm_strats = (
+        {
+            str(tk).lower(): {str(ck).lower(): cv for ck, cv in tmap.items()}
+            for tk, tmap in table_col_strategies.items()
+        }
+        if table_col_strategies is not None
+        else None
+    )
+    return norm_schemas, norm_strats
+
+
+def validate_masked_query_predicates(
+    sql: str,
+    cfg: Any,
+    rules_dict: Mapping[str, Any],
+    *,
+    base_table_schemas: Mapping[str, Sequence[str]] | None = None,
+    table_col_strategies: Mapping[str, Mapping[str, Mapping[str, Any]]] | None = None,
+    allow_column_fn: Callable[[str | None, str], bool] | None = None,
+) -> None:
+    """Validate WHERE / HAVING / JOIN ON / CASE WHEN / QUALIFY predicates via sqlglot AST before executing masked queries."""
+    ast, sqlglot_dialect = _parse_sqlglot_ast(sql, cfg)
+    if ast is None:
+        raise SqlValidationError("Query rejected: unable to parse SQL safely for masked execution.")
+    configured_cols_lower = _build_configured_cols_lower(cfg, rules_dict)
+    norm_schemas, norm_strats = _normalize_schema_maps(base_table_schemas, table_col_strategies)
+    _analyze_sql_ast(
+        ast,
+        {},
+        configured_cols_lower,
+        norm_schemas,
+        sqlglot_dialect,
+        table_col_strategies=norm_strats,
+        allow_column_fn=allow_column_fn,
+        validate_predicates=True,
+    )
+
+
+def _infer_positional_strategies_from_sql(
+    sql: str,
+    columns: Sequence[str],
+    cfg: Any,
+    rules_dict: Mapping[str, Any],
+    *,
+    base_table_schemas: Mapping[str, Sequence[str]] | None = None,
+    table_col_strategies: Mapping[str, Mapping[str, Mapping[str, Any]]] | None = None,
+    allow_column_fn: Callable[[str | None, str], bool] | None = None,
+) -> list[dict[str, Any] | None]:
+    """Infer output masking strategies strictly by output column position (fail-closed on AST mismatch/errors)."""
+    ast, sqlglot_dialect = _parse_sqlglot_ast(sql, cfg)
+    configured_cols_lower = _build_configured_cols_lower(cfg, rules_dict)
+    norm_schemas, norm_strats = _normalize_schema_maps(base_table_schemas, table_col_strategies)
+    fail_closed_strat: dict[str, Any] = {
+        "kind": "SENSITIVE",
+        "strategy": "pseudonym",
+        "detector": "fail_closed:unresolved_ast",
+        "fail_closed": True,
+    }
+    if ast is None:
+        out: list[dict[str, Any] | None] = []
+        for col in columns:
+            st, _ = _strategy_for_base_column(col, configured_cols_lower)
+            out.append(_merge_strategies(st, fail_closed_strat))
+        return out
+
+    root_scope = _analyze_sql_ast(
+        ast,
+        {},
+        configured_cols_lower,
+        norm_schemas,
+        sqlglot_dialect,
+        table_col_strategies=norm_strats,
+        allow_column_fn=allow_column_fn,
+        validate_predicates=False,
+    )
+
+    if len(root_scope.slots) == len(columns):
+        resolved: list[dict[str, Any] | None] = []
+        for col, slot in zip(columns, root_scope.slots):
+            if slot.is_pure_count:
+                resolved.append({"skip": True})
+                continue
+            if slot.is_explicitly_allowed:
+                resolved.append({"allow_skip": True})
+                continue
+            st = slot.strategy
+            if slot.is_unresolved:
+                st = _merge_strategies(st, fail_closed_strat)
+            out_col_st, _ = _strategy_for_base_column(col, configured_cols_lower)
+            resolved.append(_merge_strategies(st, out_col_st))
+        return resolved
+
+    # AST projection count mismatch -> fail closed per column while preserving stronger known strategies
+    fallback_out: list[dict[str, Any] | None] = []
+    for col in columns:
+        slot = root_scope.slot_by_name.get(col.lower())
+        st = slot.strategy if slot is not None else None
+        out_col_st, _ = _strategy_for_base_column(col, configured_cols_lower)
+        merged = _merge_strategies(_merge_strategies(st, out_col_st), fail_closed_strat)
+        fallback_out.append(merged)
+    return fallback_out
 
 
 def _infer_alias_strategies_from_sql(
@@ -682,55 +2109,29 @@ def _infer_alias_strategies_from_sql(
     rules_dict: Mapping[str, Any],
     *,
     base_table_schemas: Mapping[str, Sequence[str]] | None = None,
+    table_col_strategies: Mapping[str, Mapping[str, Mapping[str, Any]]] | None = None,
+    allow_column_fn: Callable[[str | None, str], bool] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Propagate sensitive column strategies across CTEs, subqueries, UNIONs, and aliases via sqlglot AST."""
-    dialect_raw = str(getattr(cfg, "dialect", "") or "").strip().lower()
-    sqlglot_dialect = {
-        "postgres": "postgres",
-        "postgresql": "postgres",
-        "mysql": "mysql",
-        "sqlite": "sqlite",
-        "duckdb": "duckdb",
-    }.get(dialect_raw, "postgres")
-
-    sanitized_sql = sanitize_sql_for_audit(
+    positional = _infer_positional_strategies_from_sql(
         sql,
-        dialect=dialect_raw or None,
-        redact_double_quotes=False,
-    )
-    if not sanitized_sql or sanitized_sql == "<redacted invalid SQL>":
-        return {}
-    try:
-        ast = sqlglot.parse_one(sanitized_sql, read=sqlglot_dialect)
-    except Exception:
-        return {}
-
-    configured_cols_lower: dict[str, Mapping[str, Any]] = {}
-    for k, v in (getattr(cfg, "masking_columns", {}) or {}).items():
-        if isinstance(v, Mapping):
-            configured_cols_lower[str(k).lower()] = v
-    if isinstance(rules_dict.get("columns"), Mapping):
-        for k, v in rules_dict["columns"].items():
-            if isinstance(v, Mapping):
-                configured_cols_lower.setdefault(str(k).lower(), v)
-
-    root_scope = _analyze_sql_ast(
-        ast,
-        {},
-        configured_cols_lower,
-        base_table_schemas or {},
-        sqlglot_dialect,
+        columns,
+        cfg,
+        rules_dict,
+        base_table_schemas=base_table_schemas,
+        table_col_strategies=table_col_strategies,
+        allow_column_fn=allow_column_fn,
     )
     final_inferred: dict[str, dict[str, Any]] = {}
-    if len(root_scope.columns) == len(columns):
-        for col_name, (_, strat) in zip(columns, root_scope.columns):
-            if strat is not None:
-                final_inferred[col_name] = strat
-    else:
-        for col_name in columns:
-            strat = root_scope.by_name.get(col_name.lower())
-            if strat is not None:
-                final_inferred[col_name] = strat
+    for col_name, strat in zip(columns, positional):
+        if strat is None or strat.get("allow_skip"):
+            continue
+        if col_name in final_inferred:
+            merged = _merge_strategies(final_inferred[col_name], strat)
+            if merged is not None:
+                final_inferred[col_name] = merged
+        else:
+            final_inferred[col_name] = strat
     return final_inferred
 
 _ALLOWED_START_KEYWORDS = frozenset({"SELECT", "WITH", "EXPLAIN"})
@@ -826,6 +2227,13 @@ _SENSITIVE_COL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"(e[-_]?mail|邮箱)", re.IGNORECASE),
     ),
     (
+        "IDENTIFIER",
+        re.compile(
+            r"(统一社会信用代码|社会信用代码|信用代码|许可证号|许可证编号|许可编号|证照号|证照编号|备案号|备案编号|营业执照|执照号|注册号|登记号|风险记录\s*id|公权力风险\s*id|风险流水号|风险\s*id|流水号|机关代码|区划代码|行政区划|组织机构代码|纳税人识别号|税务登记号|(?:^|[^a-z0-9])(?:license[_-]?no|license[_-]?num(?:ber)?|license[_-]?code|license[_-]?id|permit[_-]?no|permit[_-]?num(?:ber)?|permit[_-]?code|permit[_-]?id|credit[_-]?code|social[_-]?credit[_-]?code|uscc|org[_-]?code|agency[_-]?code|region[_-]?code|area[_-]?code|division[_-]?code|admin[_-]?code|record[_-]?id|risk[_-]?id|serial[_-]?no|serial[_-]?num(?:ber)?|registration[_-]?no|reg[_-]?no|filing[_-]?no|taxpayer[_-]?id|tax[_-]?id|business[_-]?license)(?:$|[^a-z0-9]))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
         "AMOUNT",
         re.compile(
             r"(salary|wage|payroll|income|bonus|compensation|pay[_-]?rate|amount|price|fee|revenue|balance|cost|payment|薪资|工资|薪酬|金额|收入|回款|报价)",
@@ -839,7 +2247,7 @@ _SENSITIVE_COL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "ORG",
         re.compile(
-            r"(company|corp(?:oration)?|org(?:anization)?|enterprise|customer|client|vendor|supplier|merchant|title|公司|企业|客户|抬头|单位)",
+            r"(company|corp(?:oration)?|org(?:anization)?|enterprise|customer|client|vendor|supplier|merchant|title|entity[_-]?name|subject[_-]?name|dept(?:[_-]?name)?|department|agency|bureau|authority|(?:^|[^a-z0-9])entity(?:$|[^a-z0-9])|公司|企业|客户|抬头|单位|主体名称|企业名称|单位名称|机构名称|触发机关|机关)",
             re.IGNORECASE,
         ),
     ),
@@ -1108,8 +2516,14 @@ def detect_sensitive_column_kind(column_name: str) -> str | None:
     if not column_name:
         return None
     for kind, pattern in _SENSITIVE_COL_PATTERNS:
+        if kind == "IDENTIFIER":
+            if match_strong_identifier_header(column_name) or pattern.search(column_name):
+                return "IDENTIFIER"
+            continue
         if pattern.search(column_name):
             return kind
+    if match_strong_identifier_header(column_name):
+        return "IDENTIFIER"
     return None
 
 
@@ -1408,20 +2822,141 @@ class DbService:
     def reveal_token(self, token: str) -> RevealResult:
         return self._vault.reveal(token)
 
-    def _is_column_allowed(self, connection: str, column: str) -> bool:
-        col_lower = column.lower()
-        if self._masking_rules_cfg is not None:
-            for rule in self._masking_rules_cfg.table_rules.values():
-                if any(c.lower() == col_lower for c in rule.allowed_columns):
+    def _matching_table_rules(
+        self,
+        connection: str,
+        source_table: str | None,
+    ) -> list[Any]:
+        if not source_table:
+            return []
+        conn_low = connection.strip().lower()
+        tbl_low = source_table.strip().lower()
+        tbl_short = tbl_low.rsplit(".", 1)[-1]
+        cfg_schema = ""
+        conn_cfg = self._connections.get(connection)
+        if conn_cfg is not None and conn_cfg.schema:
+            cfg_schema = conn_cfg.schema.strip().lower()
+
+        matched: list[Any] = []
+
+        def _rule_matches_key(rk_raw: str) -> bool:
+            rk = rk_raw.strip().lower()
+            if not rk:
+                return False
+            if "." not in rk:
+                return rk == tbl_short
+            parts = rk.split(".")
+            if len(parts) == 2:
+                prefix, tpart = parts
+                if prefix == conn_low and tpart in {tbl_low, tbl_short}:
                     return True
+                if cfg_schema and prefix == cfg_schema and tpart == tbl_short and prefix not in {
+                    c.lower() for c in self._connections
+                }:
+                    return True
+                return False
+            if len(parts) == 3:
+                cpart, spart, tpart = parts
+                return cpart == conn_low and tpart == tbl_short and (spart == cfg_schema or f"{spart}.{tpart}" == tbl_low)
+            return False
+
+        if self._masking_rules_cfg is not None:
+            for rk, rule in self._masking_rules_cfg.table_rules.items():
+                if _rule_matches_key(str(rk)):
+                    matched.append(rule)
+        dict_rules = self._masking_rules_dict.get("table_rules")
+        if isinstance(dict_rules, Mapping):
+            for rk, rule in dict_rules.items():
+                if _rule_matches_key(str(rk)):
+                    matched.append(rule)
+        return matched
+
+    def _is_source_column_allowed(
+        self,
+        connection: str,
+        source_table: str | None,
+        source_column: str,
+    ) -> bool:
+        if not source_table or not source_column:
+            return False
+        conn_low = connection.strip().lower()
+        tbl_low = source_table.strip().lower()
+        tbl_short = tbl_low.rsplit(".", 1)[-1]
+        col_low = source_column.strip().lower()
+
+        for rule in self._matching_table_rules(connection, source_table):
+            allowed_list = (
+                rule.get("allowed_columns", [])
+                if isinstance(rule, Mapping)
+                else getattr(rule, "allowed_columns", [])
+            )
+            if any(str(c).strip().lower() == col_low for c in (allowed_list or [])):
+                return True
+
         allowed_cols = self._masking_rules_dict.get("allow_columns") or []
-        if any(str(c).lower() == col_lower for c in allowed_cols):
-            return True
+        for entry in allowed_cols:
+            entry_s = str(entry).strip().lower()
+            parts = [p for p in entry_s.split(".") if p]
+            if len(parts) == 3:
+                e_conn, e_tbl, e_col = parts
+                if e_conn == conn_low and e_tbl in {tbl_low, tbl_short} and e_col == col_low:
+                    return True
+            elif len(parts) == 2:
+                e_tbl, e_col = parts
+                if e_tbl in {tbl_low, tbl_short} and e_col == col_low:
+                    return True
+            # Never honor unscoped bare column names across arbitrary tables/aliases.
+
         if self._state is not None:
             allow_fn = getattr(self._state, "is_column_allowed", None)
-            if callable(allow_fn) and allow_fn(connection, column):
-                return True
+            if callable(allow_fn):
+                try:
+                    if allow_fn(connection, source_table, source_column):
+                        return True
+                except TypeError:
+                    pass
         return False
+
+    def _build_table_col_strategies(
+        self,
+        connection: str,
+        base_table_schemas: Mapping[str, Sequence[str]],
+    ) -> dict[str, dict[str, dict[str, Any]]]:
+        result: dict[str, dict[str, dict[str, Any]]] = {}
+        for tname in base_table_schemas:
+            rules = self._matching_table_rules(connection, tname)
+            if not rules:
+                continue
+            col_map = result.setdefault(tname.lower(), {})
+            for rule in rules:
+                col_kinds = (
+                    rule.get("column_kinds", {})
+                    if isinstance(rule, Mapping)
+                    else getattr(rule, "column_kinds", {})
+                )
+                if isinstance(col_kinds, Mapping):
+                    for cname, raw_kind in col_kinds.items():
+                        kind = str(raw_kind or "SENSITIVE").strip().upper()
+                        col_map[str(cname).strip().lower()] = {
+                            "kind": kind,
+                            "strategy": "range" if kind == "AMOUNT" else ("remark" if kind == "REMARK" else "pseudonym"),
+                            "detector": f"table_rule:{tname}:{cname}",
+                        }
+                masked_cols = (
+                    rule.get("masked_columns", [])
+                    if isinstance(rule, Mapping)
+                    else getattr(rule, "masked_columns", [])
+                )
+                for cname in (masked_cols or []):
+                    ckey = str(cname).strip().lower()
+                    if ckey and ckey not in col_map:
+                        auto_kind = detect_sensitive_column_kind(str(cname)) or "SENSITIVE"
+                        col_map[ckey] = {
+                            "kind": auto_kind,
+                            "strategy": "range" if auto_kind == "AMOUNT" else "pseudonym",
+                            "detector": f"table_rule:{tname}:{cname}",
+                        }
+        return result
 
     def _is_term_allowed(self, term: str) -> bool:
         if self._masking_rules_cfg is not None and term in self._masking_rules_cfg.allowlist:
@@ -1467,6 +3002,26 @@ class DbService:
 
         masked = text
         hits: list[dict[str, Any]] = []
+        id_matches = [
+            m
+            for m in scan_static_and_amount_rules(masked)
+            if m.kind == "IDENTIFIER" and not self._is_term_allowed(m.value)
+        ]
+        if id_matches:
+            id_matches.sort(key=lambda m: (m.start, -(m.end - m.start)))
+            out_parts: list[str] = []
+            pos = 0
+            for m in id_matches:
+                if m.start < pos:
+                    continue
+                out_parts.append(masked[pos : m.start])
+                tok = self._tokenize("IDENTIFIER", m.value)
+                out_parts.append(tok)
+                hits.append({"kind": "IDENTIFIER", "token": tok, "detector": m.detector})
+                pos = m.end
+            out_parts.append(masked[pos:])
+            masked = "".join(out_parts)
+
         for kind, pattern in _FALLBACK_TEXT_PATTERNS:
             def _repl(match: re.Match[str], _kind: str = kind) -> str:
                 if _kind == "SECRET" and match.lastindex:
@@ -1797,7 +3352,9 @@ class DbService:
 
         t0 = time.perf_counter()
         conn = self._connect_readonly(cfg)
+        base_table_schemas: dict[str, list[str]] = {}
         try:
+            base_table_schemas = _probe_base_table_schemas_for_stars(conn, clean_sql, cfg, all_tables=True)
             cur = conn.cursor()
             try:
                 cur.execute(clean_sql)
@@ -1805,6 +3362,12 @@ class DbService:
                 fetched = cur.fetchmany(capped + 1)
                 truncated = len(fetched) > capped
                 rows_raw = fetched[:capped]
+            except Exception as exc:
+                raise DbServiceError(
+                    f"Read-only query execution failed: {_sanitize_db_error(exc)}",
+                    status_code=400,
+                    code="sql_execution_failed",
+                ) from exc
             finally:
                 cur.close()
         finally:
@@ -1816,6 +3379,8 @@ class DbService:
 
         duration_ms = int((time.perf_counter() - t0) * 1000)
         audit_sql = sanitize_sql_for_audit(clean_sql, dialect=cfg.dialect)
+        known_base_cols = _collect_known_base_columns(base_table_schemas)
+        safe_columns = _sanitize_output_columns(columns, dialect=cfg.dialect, known_base_columns=known_base_cols)
         rows = [[_serialize_cell(v) for v in row] for row in rows_raw]
         browse_id = f"brw_{secrets.token_hex(8)}"
         record_id = f"rec_{secrets.token_hex(8)}"
@@ -1857,11 +3422,11 @@ class DbService:
             while len(self._browse_views) > 32:
                 self._browse_views.popitem(last=False)
 
-        audit_columns = _sanitize_audit_columns(columns, dialect=cfg.dialect)
+        audit_columns = _sanitize_audit_columns(safe_columns, dialect=cfg.dialect)
         model_payload = {
             "browseId": browse_id,
             "rowCount": len(rows),
-            "columns": columns,
+            "columns": safe_columns,
             "durationMs": duration_ms,
         }
         self._persist_audit_record(
@@ -1944,8 +3509,23 @@ class DbService:
 
         t0 = time.perf_counter()
         base_table_schemas: dict[str, list[str]] = {}
+        table_col_strategies: dict[str, dict[str, dict[str, Any]]] = {}
+
+        def _allow_col(src_tbl: str | None, src_col: str) -> bool:
+            return self._is_source_column_allowed(cfg.name, src_tbl, src_col)
+
         conn = self._connect_readonly(cfg)
         try:
+            base_table_schemas = _probe_base_table_schemas_for_stars(conn, clean_sql, cfg, all_tables=True)
+            table_col_strategies = self._build_table_col_strategies(cfg.name, base_table_schemas)
+            validate_masked_query_predicates(
+                clean_sql,
+                cfg,
+                self._masking_rules_dict,
+                base_table_schemas=base_table_schemas,
+                table_col_strategies=table_col_strategies,
+                allow_column_fn=_allow_col,
+            )
             cur = conn.cursor()
             try:
                 cur.execute(clean_sql)
@@ -1953,9 +3533,14 @@ class DbService:
                 fetched = cur.fetchmany(effective_limit + 1)
                 truncated = len(fetched) > effective_limit
                 rows_raw = fetched[:effective_limit]
+            except Exception as exc:
+                raise DbServiceError(
+                    f"Read-only query execution failed: {_sanitize_db_error(exc)}",
+                    status_code=400,
+                    code="sql_execution_failed",
+                ) from exc
             finally:
                 cur.close()
-            base_table_schemas = _probe_base_table_schemas_for_stars(conn, clean_sql, cfg)
         finally:
             try:
                 conn.rollback()
@@ -1965,42 +3550,51 @@ class DbService:
 
         duration_ms = int((time.perf_counter() - t0) * 1000)
 
-        col_strategies: dict[str, dict[str, Any]] = {}
-        alias_strategies = _infer_alias_strategies_from_sql(
+        known_base_cols = _collect_known_base_columns(base_table_schemas)
+        safe_columns = _sanitize_output_columns(columns, dialect=cfg.dialect, known_base_columns=known_base_cols)
+        pos_inferred = _infer_positional_strategies_from_sql(
             clean_sql,
             columns,
             cfg,
             self._masking_rules_dict,
             base_table_schemas=base_table_schemas,
+            table_col_strategies=table_col_strategies,
+            allow_column_fn=_allow_col,
         )
-        for col in columns:
-            if self._is_column_allowed(cfg.name, col):
+
+        pos_strategies: list[dict[str, Any] | None] = []
+        masked_columns_summary: dict[str, str] = {}
+        for idx, (raw_col, display_col) in enumerate(zip(columns, safe_columns)):
+            inferred = pos_inferred[idx] if idx < len(pos_inferred) else None
+            if inferred is not None and (inferred.get("skip") or inferred.get("allow_skip")):
+                pos_strategies.append(None)
                 continue
-            if alias_strategies.get(col, {}).get("skip"):
-                continue
-            configured = cfg.masking_columns.get(col) or (
-                self._masking_rules_dict.get("columns", {}).get(col)
+            configured = cfg.masking_columns.get(raw_col) or (
+                self._masking_rules_dict.get("columns", {}).get(raw_col)
                 if isinstance(self._masking_rules_dict.get("columns"), Mapping)
                 else None
             )
+            conf_strat: dict[str, Any] | None = None
             if isinstance(configured, Mapping):
-                col_strategies[col] = {
+                conf_strat = {
                     "kind": str(configured.get("kind") or "SENSITIVE").upper(),
                     "strategy": str(configured.get("strategy") or "pseudonym"),
                     "detector": f"configured:{configured.get('strategy') or 'pseudonym'}",
                 }
-                continue
-            auto_kind = detect_sensitive_column_kind(col)
+            auto_kind = detect_sensitive_column_kind(raw_col)
+            auto_strat: dict[str, Any] | None = None
             if auto_kind is not None:
-                strategy = "range" if auto_kind == "AMOUNT" else "pseudonym"
-                col_strategies[col] = {
+                auto_strat = {
                     "kind": auto_kind,
-                    "strategy": strategy,
+                    "strategy": "range" if auto_kind == "AMOUNT" else "pseudonym",
                     "detector": f"auto_column:{auto_kind}",
                 }
-                continue
-            if col in alias_strategies:
-                col_strategies[col] = alias_strategies[col]
+            eff_strat = _merge_strategies(_merge_strategies(inferred, conf_strat), auto_strat)
+            pos_strategies.append(eff_strat)
+            if _is_masking_strategy(eff_strat):
+                prev_kind = masked_columns_summary.get(display_col)
+                if prev_kind is None or _strategy_priority(eff_strat) > _SENSITIVITY_PRIORITY.get(prev_kind, -1):
+                    masked_columns_summary[display_col] = str(eff_strat["kind"])  # type: ignore[index]
 
         masked_rows: list[dict[str, Any]] = []
         hit_summary: dict[str, int] = {}
@@ -2010,23 +3604,23 @@ class DbService:
         for row_idx, raw_row in enumerate(rows_raw):
             out_row: dict[str, Any] = {}
             changed_fields: list[dict[str, Any]] = []
-            for col_idx, (col, raw_val) in enumerate(zip(columns, raw_row)):
-                audit_col = _sanitize_audit_column_name(col, dialect=cfg.dialect)
+            for col_idx, (display_col, raw_val) in enumerate(zip(safe_columns, raw_row)):
+                audit_col = _sanitize_audit_column_name(display_col, dialect=cfg.dialect)
                 val = _serialize_cell(raw_val)
                 if val is None or val == "":
-                    out_row[col] = val
+                    out_row[display_col] = val
                     continue
 
-                strat = col_strategies.get(col)
+                strat = pos_strategies[col_idx] if col_idx < len(pos_strategies) else None
                 if strat is not None:
                     kind = strat["kind"]
                     plain_str = str(val)
                     if self._is_term_allowed(plain_str):
-                        out_row[col] = val
+                        out_row[display_col] = val
                         continue
                     token = self._tokenize(kind, plain_str)
                     masked_val = _bucket_amount(plain_str) if strat["strategy"] == "range" else token
-                    out_row[col] = masked_val
+                    out_row[display_col] = masked_val
                     hit_summary[kind] = hit_summary.get(kind, 0) + 1
                     det = detections_by_token.setdefault(
                         token,
@@ -2044,7 +3638,7 @@ class DbService:
                     changed_fields.append({"column": audit_col, "token": token, "masked": masked_val})
                 elif isinstance(val, str):
                     masked_text, text_hits = self._mask_free_text(val)
-                    out_row[col] = masked_text
+                    out_row[display_col] = masked_text
                     if text_hits:
                         for hit in text_hits:
                             kind = str(hit.get("kind") or "SENSITIVE").upper()
@@ -2078,7 +3672,7 @@ class DbService:
                         numeric_kind = "BANK_CARD"
                     if numeric_kind is not None and not self._is_term_allowed(num_str):
                         token = self._tokenize(numeric_kind, num_str)
-                        out_row[col] = token
+                        out_row[display_col] = token
                         hit_summary[numeric_kind] = hit_summary.get(numeric_kind, 0) + 1
                         det = detections_by_token.setdefault(
                             token,
@@ -2095,9 +3689,9 @@ class DbService:
                             det["locations"].append({"row": row_idx + 1, "column": audit_col, "column_index": col_idx})
                         changed_fields.append({"column": audit_col, "token": token, "masked": token})
                     else:
-                        out_row[col] = val
+                        out_row[display_col] = val
                 else:
-                    out_row[col] = val
+                    out_row[display_col] = val
 
             masked_rows.append(out_row)
             if changed_fields and len(diff_blocks) < 10:
@@ -2145,10 +3739,10 @@ class DbService:
                 "tool": "db_query_masked",
                 "dialect": cfg.dialect,
                 "sql": sanitize_sql_for_audit(clean_sql, dialect=cfg.dialect),
-                "columns": _sanitize_audit_columns(columns, dialect=cfg.dialect),
+                "columns": _sanitize_audit_columns(safe_columns, dialect=cfg.dialect),
                 "masked_columns": {
-                    _sanitize_audit_column_name(col, dialect=cfg.dialect): info["kind"]
-                    for col, info in col_strategies.items()
+                    _sanitize_audit_column_name(col, dialect=cfg.dialect): kind
+                    for col, kind in masked_columns_summary.items()
                 },
                 "row_count": len(masked_rows),
                 "limit": effective_limit,
@@ -2160,11 +3754,11 @@ class DbService:
 
         return {
             "connection": cfg.name,
-            "columns": columns,
+            "columns": safe_columns,
             "rows": masked_rows,
             "rowCount": len(masked_rows),
             "truncated": truncated,
-            "maskedColumns": {col: info["kind"] for col, info in col_strategies.items()},
+            "maskedColumns": masked_columns_summary,
             "hitSummary": hit_summary,
             "recordId": record_id,
             "durationMs": duration_ms,
@@ -2205,9 +3799,11 @@ class DbService:
         conn = self._connect_readonly(cfg)
         row_count = 0
         columns: list[str] = []
+        base_table_schemas: dict[str, list[str]] = {}
         try:
             from openpyxl.cell import WriteOnlyCell
 
+            base_table_schemas = _probe_base_table_schemas_for_stars(conn, clean_sql, cfg, all_tables=True)
             wb = openpyxl.Workbook(write_only=True)
             ws = wb.create_sheet(title=sheet_title)
 
@@ -2231,6 +3827,12 @@ class DbService:
                     for row in batch:
                         ws.append([_safe_excel_cell(v) for v in row])
                         row_count += 1
+            except Exception as exc:
+                raise DbServiceError(
+                    f"Read-only export query failed: {_sanitize_db_error(exc)}",
+                    status_code=400,
+                    code="sql_execution_failed",
+                ) from exc
             finally:
                 cur.close()
             wb.save(export_path)
@@ -2292,12 +3894,14 @@ class DbService:
                     )
                 )
 
-        audit_export_columns = _sanitize_audit_columns(columns, dialect=cfg.dialect)
+        known_base_cols = _collect_known_base_columns(base_table_schemas)
+        safe_export_columns = _sanitize_output_columns(columns, dialect=cfg.dialect, known_base_columns=known_base_cols)
+        audit_export_columns = _sanitize_audit_columns(safe_export_columns, dialect=cfg.dialect)
         model_payload = {
             "ok": True,
             "exportId": export_id,
             "rowCount": row_count,
-            "columns": columns,
+            "columns": safe_export_columns,
             "durationMs": duration_ms,
         }
         self._persist_audit_record(

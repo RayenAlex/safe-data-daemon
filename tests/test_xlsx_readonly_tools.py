@@ -497,3 +497,303 @@ def test_xlsx_export_xlsx_joins_sheets_and_downloads_via_onetime_ticket_zero_pla
             json={"dataset_id": ds_id, "sql": bad_sql},
         )
         assert bad.status_code == 400
+
+
+def _make_dual_sheet_prod_xlsx_bytes() -> bytes:
+    """Create a realistic dual-sheet production workbook mirroring inspection/licensing exports."""
+    wb = openpyxl.Workbook()
+    ws1 = wb.active
+    ws1.title = "公权力导出"
+    ws1.append(
+        [
+            "统一社会信用代码",
+            "许可证号/备案号",
+            "许可证编号",
+            "风险记录ID",
+            "公权力风险ID（流水号）",
+            "触发机关代码",
+            "主体名称",
+            "触发机关",
+            "预警类型",
+            "field_code",
+        ]
+    )
+    rows1 = [
+        ("911101057177434698", "SC10431011500123", "XK-2026-0001", "RK-8801", "GW-20260401-00001", "310115", "上海甲餐饮管理有限公司", "上海市浦东新区市场监管一所", "证照临期", "BIZ-XY-202601"),
+        ("911101057177434698", "JY131011500202", "XK-2026-0002", "RK-8802", "GW-20260401-00002", "310115", "上海甲餐饮管理有限公司", "上海市浦东新区市场监管一所", "证照临期", "BIZ-XY-202602"),
+        ("91310000132215678W", "SC10431011500456", "XK-2026-0003", "RK-8803", "GW-20260401-00003", "110105", "北京乙食品科技有限公司", "北京市朝阳区市场监管二所", "超范围经营", "BIZ-XY-202603"),
+        ("91440300MA5F123452", "沪餐备2026-9001", "XK-2026-0004", "RK-8804", "GW-20260401-00004", "440304", "深圳丙生物医药有限公司", "深圳市福田区市场监管三所", "证照临期", "BIZ-XY-202604"),
+        ("91110105717743469X_BAD", "JY440300999888", "XK-2026-0005", "RK-8805", "GW-20260401-00005", "440305", "杭州丁供应链有限公司", "杭州市余杭区市场监管四所", "超范围经营", "BIZ-XY-202605"),
+    ]
+    for r in rows1:
+        ws1.append(list(r))
+
+    ws2 = wb.create_sheet(title="Sheet1")
+    ws2.append(["统一社会信用代码", "主体名称", "许可证编号", "触发机关", "预警类型"])
+    rows2 = [
+        (" 911101057177434698 ", "上海甲餐饮管理有限公司", "XK-2026-0001", "上海市浦东新区市场监管一所", "证照临期"),
+        ("91310000132215678W", "北京乙食品科技有限公司", "XK-2026-0003", "北京市朝阳区市场监管二所", "超范围经营"),
+        ("91999999999999999Z", "成都未匹配企业有限公司", "XK-2026-9999", "成都市武侯区市场监管局", "证照临期"),
+    ]
+    for r in rows2:
+        ws2.append(list(r))
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def test_xlsx_redteam_p0_1_p0_2_p0_3_dual_sheet_masking_and_predicate_guards(tmp_path: Path) -> None:
+    """Comprehensive red-team suite on dual-sheet workbook across L1, L2, old-REMARK override, counts, bypasses, and P0-3 predicates."""
+    from safe_data_daemon.audit_store import PLACEHOLDER_TOKEN_RE
+
+    data_dir = tmp_path / "daemon_home"
+    cfg = load_config(data_dir=data_dir)
+    panel_tok = generate_token()
+    bridge_tok = generate_token()
+    runtime_info = RuntimeInfo(
+        host="127.0.0.1",
+        port=19877,
+        pid=12345,
+        panel_token=panel_tok,
+        bridge_token=bridge_tok,
+        data_dir=str(data_dir),
+    )
+    state = init_state(cfg, runtime_info=runtime_info)
+    app = create_app(state)
+    client = TestClient(app)
+    panel_headers = {"Authorization": f"Bearer {panel_tok}"}
+    bridge_headers = {"Authorization": f"Bearer {bridge_tok}"}
+
+    ds_id = _upload_xlsx(client, panel_headers, _make_dual_sheet_prod_xlsx_bytes(), filename="dual_prod.xlsx")
+
+    secrets = [
+        "911101057177434698",
+        "91310000132215678W",
+        "91440300MA5F123452",
+        "91110105717743469X_BAD",
+        "SC10431011500123",
+        "JY131011500202",
+        "沪餐备2026-9001",
+        "XK-2026-0001",
+        "RK-8801",
+        "GW-20260401-00001",
+        "310115",
+        "上海甲餐饮管理有限公司",
+        "上海市浦东新区市场监管一所",
+        "BIZ-XY-202601",
+    ]
+
+    # 1. Inspect both sheets under L1 and L2 -> IDENTIFIER stays full-cell 60-bit {{IDENTIFIER_...}}, never degraded
+    def _assert_masked_queries(expected_tier: str) -> tuple[str, str]:
+        q1 = client.post(
+            "/bridge/tools/xlsx_query_masked",
+            headers=bridge_headers,
+            json={
+                "dataset_id": ds_id,
+                "sql": (
+                    'SELECT "统一社会信用代码", "许可证号/备案号", "许可证编号", '
+                    '"风险记录ID", "公权力风险ID（流水号）", "触发机关代码", '
+                    '"主体名称", "触发机关", "预警类型", "field_code" '
+                    'FROM "raw_公权力导出" ORDER BY "风险记录ID"'
+                ),
+            },
+        )
+        assert q1.status_code == 200, f"{expected_tier} q1 failed: {q1.text}"
+        body1 = q1.json()
+        dumped1 = json.dumps(body1, ensure_ascii=False)
+        for s in secrets:
+            assert s not in dumped1, f"{expected_tier} leaked secret {s}: {dumped1}"
+
+        r0 = body1["rows"][0]
+        for ident_col in (
+            "统一社会信用代码",
+            "许可证号/备案号",
+            "许可证编号",
+            "风险记录ID",
+            "公权力风险ID（流水号）",
+            "触发机关代码",
+            "field_code",
+        ):
+            val = str(r0[ident_col])
+            assert val.startswith("{{IDENTIFIER_") and PLACEHOLDER_TOKEN_RE.fullmatch(val), f"{expected_tier} {ident_col}={val}"
+        assert str(r0["主体名称"]).startswith("{{ORG_")
+        assert str(r0["触发机关"]).startswith("{{ORG_")
+        assert r0["预警类型"] == "证照临期"
+
+        # Cross-sheet consistency for trimmed USCC & ORG across "公权力导出" and "Sheet1"
+        q2 = client.post(
+            "/bridge/tools/xlsx_query_masked",
+            headers=bridge_headers,
+            json={
+                "dataset_id": ds_id,
+                "sql": (
+                    'SELECT TRIM("统一社会信用代码") AS uscc, "主体名称" '
+                    'FROM raw_Sheet1 ORDER BY "许可证编号"'
+                ),
+            },
+        )
+        assert q2.status_code == 200, q2.text
+        body2 = q2.json()
+        dumped2 = json.dumps(body2, ensure_ascii=False)
+        for s in secrets:
+            assert s not in dumped2, f"{expected_tier} Sheet1 leaked {s}: {dumped2}"
+
+        # Sheet1 row 0 (" 911101057177434698 ") trimmed equals row 0 of 公权力导出
+        assert body2["rows"][0]["uscc"] == r0["统一社会信用代码"]
+        assert body2["rows"][0]["主体名称"] == r0["主体名称"]
+        return str(r0["统一社会信用代码"]), str(r0["许可证编号"])
+
+    l1_uscc_tok, _ = _assert_masked_queries("L1")
+
+    # Simulate legacy persisted REMARK profile on ds_rec.sheets -> query must still upgrade to IDENTIFIER / ORG!
+    ds_rec = state.get_dataset(ds_id)
+    assert ds_rec is not None
+    mutated = 0
+    for sheet_meta in ds_rec.sheets:
+        for col_prof in sheet_meta.get("column_profiles", sheet_meta.get("columns", [])):
+            if isinstance(col_prof, dict) and col_prof.get("name", col_prof.get("column_name")) in (
+                "统一社会信用代码",
+                "许可证号/备案号",
+                "触发机关代码",
+                "主体名称",
+            ):
+                if "sensitivity" in col_prof:
+                    col_prof["sensitivity"] = "REMARK"
+                if "kind" in col_prof:
+                    col_prof["kind"] = "REMARK"
+                if "sensitivity_kind" in col_prof:
+                    col_prof["sensitivity_kind"] = "REMARK"
+                mutated += 1
+    assert mutated >= 4
+
+    # Under both L1 and L2, legacy REMARK overrides must produce identical IDENTIFIER/ORG protection
+    _assert_masked_queries("L1-legacy-override")
+    pol = client.post(f"/datasets/{ds_id}/policy", headers=panel_headers, json={"tier": "L2"})
+    assert pol.status_code == 200
+    l2_uscc_tok, _ = _assert_masked_queries("L2-legacy-override")
+    assert l2_uscc_tok == l1_uscc_tok
+
+    # 2. P0-2 Pure count exemptions (COUNT(*), COUNT(col), SUM(CASE WHEN TRIM=TRIM THEN 1 ELSE 0 END))
+    q_cnt = client.post(
+        "/bridge/tools/xlsx_query_masked",
+        headers=bridge_headers,
+        json={
+            "dataset_id": ds_id,
+            "sql": (
+                'SELECT '
+                'COUNT(*) AS total_rows, '
+                'COUNT(a."统一社会信用代码") AS non_null_uscc, '
+                'SUM(CASE WHEN COALESCE(TRIM(a."统一社会信用代码"), \'\') = COALESCE(TRIM(b."统一社会信用代码"), \'\') THEN 1 ELSE 0 END) AS matched_rows, '
+                'SUM(CASE WHEN a."预警类型" = \'证照临期\' THEN 1 ELSE 0 END) AS near_expiry_cnt '
+                'FROM "raw_公权力导出" a '
+                'LEFT JOIN raw_Sheet1 b ON TRIM(a."统一社会信用代码") = TRIM(b."统一社会信用代码")'
+            ),
+        },
+    )
+    assert q_cnt.status_code == 200, q_cnt.text
+    cnt_row = q_cnt.json()["rows"][0]
+    assert cnt_row["total_rows"] == 5  # 5 rows in 公权力导出, each matches at most 1 row in Sheet1
+    assert cnt_row["non_null_uscc"] == 5
+    assert cnt_row["matched_rows"] == 3  # 2 matches for 911101... + 1 match for 913100...
+    assert cnt_row["near_expiry_cnt"] == 3  # rows 0, 1, 3 have 证照临期
+
+    # 3. P0-2 Bypass vectors MUST NOT leak plaintext (MAX, MIN, FIRST, STRING_AGG, SUBSTR, CAST, DISTINCT, duplicate col, CTE, UNION)
+    q_bypass = client.post(
+        "/bridge/tools/xlsx_query_masked",
+        headers=bridge_headers,
+        json={
+            "dataset_id": ds_id,
+            "sql": (
+                'WITH cte AS ('
+                '  SELECT "统一社会信用代码" AS u, "触发机关" AS org FROM "raw_公权力导出" '
+                '  UNION ALL '
+                '  SELECT TRIM("统一社会信用代码") AS u, "触发机关" AS org FROM raw_Sheet1'
+                ') '
+                'SELECT '
+                '  u AS dup, '
+                '  COUNT(*) AS dup, '
+                '  COUNT(DISTINCT u) AS c_dist, '
+                '  MAX(u) AS m_max, '
+                '  MIN(u) AS m_min, '
+                '  FIRST(u) AS m_first, '
+                '  STRING_AGG(org, \'|\') AS m_agg, '
+                '  SUBSTR(u, 1, 8) AS m_sub, '
+                '  CAST(u AS VARCHAR) AS m_cast '
+                'FROM cte GROUP BY u'
+            ),
+        },
+    )
+    assert q_bypass.status_code == 200, q_bypass.text
+    bypass_body = q_bypass.json()
+    bypass_dump = json.dumps(bypass_body, ensure_ascii=False)
+    for leak in ("91110105", "91310000", "91440300", "91999999", "上海市浦东", "北京市朝阳"):
+        assert leak not in bypass_dump, f"Bypass leaked {leak}: {bypass_dump}"
+
+    # Verify raw rows still preserve tuple order: positional column 0 is IDENTIFIER token, column 1 is exact int count
+    first_cols = bypass_body["columns"]
+    assert first_cols[0] == "dup"
+    # Even if duplicate col 'dup' was deduped or kept in dict/cols, no raw USCC prefix may appear anywhere
+
+    # 4. P0-3 Predicate rejection on sensitive columns across L1 & L2 with zero literal echo
+    rejected_predicates = [
+        ('SELECT COUNT(*) FROM "raw_公权力导出" WHERE "统一社会信用代码" = \'911101057177434698\'', "911101057177434698"),
+        ('SELECT COUNT(*) FROM "raw_公权力导出" WHERE "许可证号/备案号" LIKE \'SC1043%\'', "SC1043"),
+        ('SELECT COUNT(*) FROM "raw_公权力导出" WHERE "主体名称" ILIKE \'%甲餐饮%\'', "甲餐饮"),
+        ('SELECT COUNT(*) FROM "raw_公权力导出" WHERE SUBSTR("触发机关代码", 1, 3) = \'310\'', "310"),
+        ('SELECT COUNT(*) FROM "raw_公权力导出" WHERE "触发机关" IN (\'上海市浦东新区市场监管一所\')', "上海市浦东新区市场监管一所"),
+        ('SELECT SUM(CASE WHEN "统一社会信用代码" = \'91310000132215678W\' THEN 1 ELSE 0 END) FROM "raw_公权力导出"', "91310000132215678W"),
+        ('SELECT ("许可证编号" LIKE \'XK-2026%\') AS probe FROM "raw_公权力导出"', "XK-2026"),
+        ('SELECT "触发机关" FROM "raw_公权力导出" GROUP BY "触发机关" HAVING MAX("统一社会信用代码") > \'9100\'', "9100"),
+        ('SELECT COUNT(*) FROM "raw_公权力导出" WHERE "预警类型" = \'证照临期\' QUALIFY COUNT(*) FILTER (WHERE "触发机关代码" = \'310115\') > 0', "310115"),
+    ]
+    for bad_sql, probe_literal in rejected_predicates:
+        bad_resp = client.post(
+            "/bridge/tools/xlsx_query_masked",
+            headers=bridge_headers,
+            json={"dataset_id": ds_id, "sql": bad_sql},
+        )
+        assert bad_resp.status_code == 400, f"Expected 400 for {bad_sql}, got {bad_resp.status_code}: {bad_resp.text}"
+        assert probe_literal not in bad_resp.text, f"Error echoed literal {probe_literal}: {bad_resp.text}"
+
+    # Allowed predicate on non-sensitive enum + IS NOT NULL + column-to-column TRIM equality
+    good_pred = client.post(
+        "/bridge/tools/xlsx_query_masked",
+        headers=bridge_headers,
+        json={
+            "dataset_id": ds_id,
+            "sql": (
+                'SELECT COUNT(*) AS ok_cnt '
+                'FROM "raw_公权力导出" a '
+                'JOIN raw_Sheet1 b ON TRIM(a."统一社会信用代码") = TRIM(b."统一社会信用代码") '
+                'WHERE a."预警类型" = \'证照临期\' AND a."触发机关" IS NOT NULL'
+            ),
+        },
+    )
+    assert good_pred.status_code == 200, good_pred.text
+    assert good_pred.json()["rows"][0]["ok_cnt"] == 2
+
+    # 5. Unaliased expression & xlsx_export_xlsx column name sanitization (zero SQL literal / sensitive text leak)
+    q_col = client.post(
+        "/bridge/tools/xlsx_query_masked",
+        headers=bridge_headers,
+        json={
+            "dataset_id": ds_id,
+            "sql": 'SELECT COALESCE("统一社会信用代码", \'LEAK_HEADER_SECRET\') FROM "raw_公权力导出" LIMIT 1',
+        },
+    )
+    assert q_col.status_code == 200, q_col.text
+    assert "LEAK_HEADER_SECRET" not in json.dumps(q_col.json(), ensure_ascii=False)
+
+    exp = client.post(
+        "/bridge/tools/xlsx_export_xlsx",
+        headers=bridge_headers,
+        json={
+            "dataset_id": ds_id,
+            "sql": 'SELECT COALESCE("统一社会信用代码", \'EXPORT_COL_SECRET\'), "预警类型" FROM "raw_公权力导出"',
+            "output_name": "sanitized_export.xlsx",
+        },
+    )
+    assert exp.status_code == 200, exp.text
+    assert "EXPORT_COL_SECRET" not in json.dumps(exp.json(), ensure_ascii=False)
+

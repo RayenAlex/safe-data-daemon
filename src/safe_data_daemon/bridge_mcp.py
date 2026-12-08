@@ -640,6 +640,8 @@ _SAFE_MCP_ERROR_TEMPLATES: dict[str, str] = {
     "INVALID_TOOL": "Requested tool is not permitted by safe-data-mcp-bridge.",
     "CONNECTION_NOT_FOUND": "Requested database connection is not configured in safe-data-daemon.",
     "SQL_VALIDATION_ERROR": "SQL query rejected by read-only safety validator.",
+    "SQL_VALIDATION_FAILED": "SQL query rejected by read-only safety validator.",
+    "SQL_EXECUTION_FAILED": "SQL query execution failed safely; check syntax and column names.",
     "INVALID_QUERY": "SQL query rejected by read-only safety validator.",
     "L1_POLICY_VIOLATION": "Operation blocked by L1 privacy policy; upgrade dataset to L2 in the SafeData panel to enable semantic extraction.",
     "GUARD_UNAVAILABLE": "Local PII Guard model is unavailable; operation failed closed.",

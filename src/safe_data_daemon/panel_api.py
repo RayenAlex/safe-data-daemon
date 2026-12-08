@@ -51,14 +51,22 @@ from .db_service import (
     StagingNotFoundError,
     WriteCredentialNotConfiguredError,
     _RE_NUMERIC_CN_PHONE,
+    _SENSITIVITY_PRIORITY,
     _bucket_amount,
+    _collect_known_base_columns,
     _infer_alias_strategies_from_sql,
+    _infer_positional_strategies_from_sql,
+    _is_masking_strategy,
     _luhn_valid,
+    _merge_strategies,
     _sanitize_audit_column_name,
     _sanitize_audit_columns,
     _sanitize_export_filename,
+    _sanitize_output_columns,
+    _strategy_priority,
     detect_sensitive_column_kind,
     sanitize_sql_for_audit,
+    validate_masked_query_predicates,
 )
 from .engine.duckdb_runner import (
     DatasetIngestResult,
@@ -75,6 +83,7 @@ from .engine.duckdb_runner import (
     SqlValidationError as EngineSqlValidationError,
     UnsupportedFormatError,
     quote_ident,
+    validate_and_normalize_sql,
 )
 from .engine.l2_extract_worker import (
     L2DedupCache,
@@ -105,6 +114,92 @@ SELF_AUTHENTICATED = True
 _UPLOAD_CHUNK_BYTES = 1024 * 1024
 _EXPORT_STREAM_CHUNK_BYTES = 64 * 1024
 _RE_HEX_ID = re.compile(r"^[a-z]{2,4}_[a-f0-9]{8,32}$")
+_STRONG_SENSITIVE_KINDS: frozenset[str] = frozenset(
+    {
+        "SECRET",
+        "ID_CARD",
+        "IDENTIFIER",
+        "BANK_CARD",
+        "ACCOUNT",
+        "PHONE",
+        "EMAIL",
+        "ORG",
+        "PERSON",
+        "ADDRESS",
+    }
+)
+
+
+def _resolve_dataset_column_kind(
+    col_name: str,
+    raw_kind: str,
+    *,
+    in_sensitive_set: bool = False,
+) -> str | None:
+    """Merge ingest column sensitivity with header heuristics so strong sensitive kinds override old REMARK profiles."""
+    raw_upper = raw_kind.strip().upper()
+    auto_kind = detect_sensitive_column_kind(col_name)
+    if raw_upper == "SECRET" or auto_kind == "SECRET":
+        return "SECRET"
+    if auto_kind in _STRONG_SENSITIVE_KINDS and (not raw_upper or raw_upper in {"REMARK", "SENSITIVE"}):
+        return auto_kind
+    if raw_upper and auto_kind:
+        return (
+            auto_kind
+            if _SENSITIVITY_PRIORITY.get(auto_kind, 0) > _SENSITIVITY_PRIORITY.get(raw_upper, 0)
+            else raw_upper
+        )
+    if raw_upper:
+        return raw_upper
+    if auto_kind:
+        return auto_kind
+    if in_sensitive_set:
+        return "SENSITIVE"
+    return None
+
+
+def _build_dataset_sql_context(
+    ds: DatasetRecord,
+) -> tuple[dict[str, list[str]], dict[str, dict[str, dict[str, str]]], set[str]]:
+    base_table_schemas: dict[str, list[str]] = {}
+    table_col_strategies: dict[str, dict[str, dict[str, str]]] = {}
+    known_base_cols: set[str] = {"row_id"}
+    for s_meta in ds.sheets:
+        tname = str(s_meta.get("tableName") or "").strip()
+        s_cols: list[str] = ["row_id"]
+        sensitive_set = set(ds.sensitive_columns.get(tname, []))
+        tbl_strat_map: dict[str, dict[str, str]] = {}
+        for c_meta in s_meta.get("columns", []):
+            cname = str(c_meta.get("name") or "").strip()
+            if not cname:
+                continue
+            s_cols.append(cname)
+            known_base_cols.add(cname)
+            raw_kind = str(c_meta.get("sensitivity") or "")
+            eff_kind = _resolve_dataset_column_kind(
+                cname,
+                raw_kind,
+                in_sensitive_set=(cname in sensitive_set),
+            )
+            if eff_kind is not None:
+                if eff_kind == "AMOUNT":
+                    strategy = "range"
+                elif eff_kind == "REMARK":
+                    strategy = "remark"
+                else:
+                    strategy = "pseudonym"
+                tbl_strat_map[cname.lower()] = {
+                    "kind": eff_kind,
+                    "strategy": strategy,
+                    "detector": f"dataset_column:{eff_kind}",
+                }
+        if tname:
+            tlow = tname.lower()
+            base_table_schemas[tlow] = s_cols
+            table_col_strategies[tlow] = tbl_strat_map
+    return base_table_schemas, table_col_strategies, known_base_cols
+
+
 _RE_PREVIEW_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ("PHONE", "static_rule", re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")),
     (
@@ -1130,8 +1225,12 @@ def create_panel_router(
                             masked_cells[col] = None
                             continue
                         text = str(_serialize_json_safe(val))
-                        col_kind = col_sens_map.get(col) or detect_sensitive_column_kind(col)
-                        if col in sensitive_set and col_kind != "REMARK" and text not in ds.allowlist:
+                        col_kind = _resolve_dataset_column_kind(
+                            col,
+                            col_sens_map.get(col, ""),
+                            in_sensitive_set=(col in sensitive_set),
+                        )
+                        if (col in sensitive_set or (col_kind is not None and col_kind in _STRONG_SENSITIVE_KINDS)) and col_kind != "REMARK" and text not in ds.allowlist:
                             kind = col_kind or "SENSITIVE"
                             token = state.vault.register(kind, text, dataset_id=ds.dataset_id)
                             masked_cells[col] = token
@@ -2237,8 +2336,10 @@ def create_bridge_router(
 
         columns = list(q_res.columns)
         rows = [[_serialize_json_safe(v) for v in row] for row in q_res.rows]
+        _, _, known_base_cols = _build_dataset_sql_context(ds)
+        safe_columns = _sanitize_output_columns(columns, dialect="postgres", known_base_columns=known_base_cols)
         audit_sql = sanitize_sql_for_audit(q_res.normalized_sql, dialect="postgres")
-        audit_columns = _sanitize_audit_columns(columns, dialect="postgres")
+        audit_columns = _sanitize_audit_columns(safe_columns, dialect="postgres")
         browse_id = f"brw_{secrets.token_hex(8)}"
         record_id = new_record_id()
 
@@ -2256,7 +2357,7 @@ def create_bridge_router(
             "browseId": browse_id,
             "datasetId": ds.dataset_id,
             "rowCount": len(rows),
-            "columns": columns,
+            "columns": safe_columns,
             "truncated": q_res.truncated,
             "durationMs": q_res.duration_ms,
         }
@@ -2314,6 +2415,30 @@ def create_bridge_router(
         hard_cap = min(state.config.masking_rules.db_query_masked_max_rows, MAX_MASKED_QUERY_ROWS)
         effective_limit = min(max(1, int(payload.limit or hard_cap)), hard_cap)
 
+        base_table_schemas, table_col_strategies, known_base_cols = _build_dataset_sql_context(ds)
+        allowed_tables = [
+            str(s_meta.get("tableName") or "").strip()
+            for s_meta in ds.sheets
+            if str(s_meta.get("tableName") or "").strip()
+        ]
+        rules_dict = state.config.masking_rules.model_dump(mode="python")
+        dummy_cfg = SimpleNamespace(dialect="duckdb", masking_columns={})
+
+        try:
+            normalized = validate_and_normalize_sql(payload.sql, allowed_tables=allowed_tables or None)
+        except EngineError as exc:
+            _raise_for_engine_error(exc)
+        try:
+            validate_masked_query_predicates(
+                normalized.sql,
+                dummy_cfg,
+                rules_dict,
+                base_table_schemas=base_table_schemas,
+                table_col_strategies=table_col_strategies,
+            )
+        except DbServiceError as exc:
+            _raise_for_db_error(exc)
+
         try:
             q_res = runner.run_readonly_query(
                 dataset_id=ds.dataset_id,
@@ -2325,79 +2450,49 @@ def create_bridge_router(
             _raise_for_engine_error(exc)
 
         columns = list(q_res.columns)
-        base_table_schemas: dict[str, list[str]] = {}
-        sheet_col_strategies: dict[str, dict[str, str]] = {}
-        for s_meta in ds.sheets:
-            tname = str(s_meta.get("tableName") or "").strip()
-            s_cols: list[str] = ["row_id"]
-            sensitive_set = set(ds.sensitive_columns.get(tname, []))
-            for c_meta in s_meta.get("columns", []):
-                cname = str(c_meta.get("name") or "").strip()
-                if not cname:
-                    continue
-                s_cols.append(cname)
-                raw_kind = str(c_meta.get("sensitivity") or "").strip().upper()
-                auto_kind = detect_sensitive_column_kind(cname)
-                # Prefer explicit SECRET over lower-priority heuristics; otherwise honor ingest sensitivity.
-                eff_kind = "SECRET" if (raw_kind == "SECRET" or auto_kind == "SECRET") else (raw_kind or auto_kind)
-                if eff_kind is None and cname in sensitive_set:
-                    eff_kind = "SENSITIVE"
-                if eff_kind is not None:
-                    if eff_kind == "AMOUNT":
-                        strategy = "range"
-                    elif eff_kind == "REMARK":
-                        strategy = "remark"
-                    else:
-                        strategy = "pseudonym"
-                    sheet_col_strategies[cname] = {"kind": eff_kind, "strategy": strategy}
-            if tname:
-                base_table_schemas[tname.lower()] = s_cols
-
-        rules_dict = state.config.masking_rules.model_dump(mode="python")
-        dummy_cfg = SimpleNamespace(dialect="duckdb", masking_columns=sheet_col_strategies)
-        alias_strategies = _infer_alias_strategies_from_sql(
+        safe_columns = _sanitize_output_columns(columns, dialect="postgres", known_base_columns=known_base_cols)
+        pos_inferred = _infer_positional_strategies_from_sql(
             q_res.normalized_sql,
             columns,
             dummy_cfg,
             rules_dict,
             base_table_schemas=base_table_schemas,
+            table_col_strategies=table_col_strategies,
         )
 
-        col_strategies: dict[str, dict[str, Any]] = {}
-        for col in columns:
-            if alias_strategies.get(col, {}).get("skip"):
+        pos_strategies: list[dict[str, Any] | None] = []
+        masked_columns_summary: dict[str, str] = {}
+        for idx, (raw_col, display_col) in enumerate(zip(columns, safe_columns)):
+            inferred = pos_inferred[idx] if idx < len(pos_inferred) else None
+            if inferred is not None and inferred.get("skip"):
+                pos_strategies.append(None)
                 continue
             configured = (
-                rules_dict.get("columns", {}).get(col)
+                rules_dict.get("columns", {}).get(raw_col)
                 if isinstance(rules_dict.get("columns"), dict)
                 else None
             )
+            conf_strat: dict[str, Any] | None = None
             if isinstance(configured, dict):
-                col_strategies[col] = {
+                conf_strat = {
                     "kind": str(configured.get("kind") or "SENSITIVE").upper(),
                     "strategy": str(configured.get("strategy") or "pseudonym"),
                     "detector": f"configured:{configured.get('strategy') or 'pseudonym'}",
                 }
-                continue
-            if col in sheet_col_strategies:
-                sc = sheet_col_strategies[col]
-                col_strategies[col] = {
-                    "kind": sc["kind"],
-                    "strategy": sc["strategy"],
-                    "detector": f"dataset_column:{sc['kind']}",
-                }
-                continue
-            if col in alias_strategies:
-                col_strategies[col] = alias_strategies[col]
-                continue
-            auto_kind = detect_sensitive_column_kind(col)
+            auto_kind = detect_sensitive_column_kind(raw_col)
+            auto_strat: dict[str, Any] | None = None
             if auto_kind is not None:
-                strategy = "range" if auto_kind == "AMOUNT" else "pseudonym"
-                col_strategies[col] = {
+                auto_strat = {
                     "kind": auto_kind,
-                    "strategy": strategy,
+                    "strategy": "range" if auto_kind == "AMOUNT" else "pseudonym",
                     "detector": f"auto_column:{auto_kind}",
                 }
+            eff_strat = _merge_strategies(_merge_strategies(inferred, conf_strat), auto_strat)
+            pos_strategies.append(eff_strat)
+            if _is_masking_strategy(eff_strat):
+                prev_kind = masked_columns_summary.get(display_col)
+                if prev_kind is None or _strategy_priority(eff_strat) > _SENSITIVITY_PRIORITY.get(prev_kind, -1):
+                    masked_columns_summary[display_col] = str(eff_strat["kind"])  # type: ignore[index]
 
         effective_allow = set(state.config.masking_rules.allowlist) | set(ds.allowlist) | state.list_allowed_terms()
         effective_allow_lower = {term.strip().lower() for term in effective_allow if term and term.strip()}
@@ -2417,22 +2512,22 @@ def create_bridge_router(
         for row_idx, raw_row in enumerate(q_res.rows):
             out_row: dict[str, Any] = {}
             changed_fields: list[dict[str, Any]] = []
-            for col_idx, (col, raw_val) in enumerate(zip(columns, raw_row)):
-                audit_col = _sanitize_audit_column_name(col, dialect="postgres")
+            for col_idx, (display_col, raw_val) in enumerate(zip(safe_columns, raw_row)):
+                audit_col = _sanitize_audit_column_name(display_col, dialect="postgres")
                 val = _serialize_json_safe(raw_val)
                 if val is None or val == "":
-                    out_row[col] = val
+                    out_row[display_col] = val
                     continue
 
-                strat = col_strategies.get(col)
+                strat = pos_strategies[col_idx] if col_idx < len(pos_strategies) else None
                 if strat is not None and strat.get("strategy") == "remark":
                     plain_str = str(val)
                     if ds.tier == "L1":
                         if _is_allowed(plain_str):
-                            out_row[col] = val
+                            out_row[display_col] = val
                             continue
                         token = state.vault.register("REMARK", plain_str, dataset_id=ds.dataset_id)
-                        out_row[col] = token
+                        out_row[display_col] = token
                         hit_summary["REMARK"] = hit_summary.get("REMARK", 0) + 1
                         det = detections_by_token.setdefault(
                             token,
@@ -2456,7 +2551,7 @@ def create_bridge_router(
                             custom_terms=ds.custom_terms,
                             require_guard=False,
                         )
-                        out_row[col] = m_res.masked
+                        out_row[display_col] = m_res.masked
                         if m_res.hits:
                             for hit in m_res.hits:
                                 h_kind = str(hit.get("category") or "SENSITIVE").upper()
@@ -2483,11 +2578,11 @@ def create_bridge_router(
                     kind = str(strat["kind"]).upper()
                     plain_str = str(val)
                     if _is_allowed(plain_str):
-                        out_row[col] = val
+                        out_row[display_col] = val
                         continue
                     token = state.vault.register(kind, plain_str, dataset_id=ds.dataset_id)
                     masked_val = _bucket_amount(plain_str) if strat.get("strategy") == "range" else token
-                    out_row[col] = masked_val
+                    out_row[display_col] = masked_val
                     hit_summary[kind] = hit_summary.get(kind, 0) + 1
                     det = detections_by_token.setdefault(
                         token,
@@ -2511,7 +2606,7 @@ def create_bridge_router(
                         custom_terms=ds.custom_terms,
                         require_guard=False,
                     )
-                    out_row[col] = m_res.masked
+                    out_row[display_col] = m_res.masked
                     if m_res.hits:
                         for hit in m_res.hits:
                             h_kind = str(hit.get("category") or "SENSITIVE").upper()
@@ -2545,7 +2640,7 @@ def create_bridge_router(
                         numeric_kind = "BANK_CARD"
                     if numeric_kind is not None and not _is_allowed(num_str):
                         token = state.vault.register(numeric_kind, num_str, dataset_id=ds.dataset_id)
-                        out_row[col] = token
+                        out_row[display_col] = token
                         hit_summary[numeric_kind] = hit_summary.get(numeric_kind, 0) + 1
                         det = detections_by_token.setdefault(
                             token,
@@ -2562,9 +2657,9 @@ def create_bridge_router(
                             det["locations"].append({"row": row_idx + 1, "column": audit_col, "column_index": col_idx})
                         changed_fields.append({"column": audit_col, "token": token, "masked": token})
                     else:
-                        out_row[col] = val
+                        out_row[display_col] = val
                 else:
-                    out_row[col] = val
+                    out_row[display_col] = val
 
             masked_rows.append(out_row)
             if changed_fields and len(diff_blocks) < 10:
@@ -2587,8 +2682,7 @@ def create_bridge_router(
             state.vault.pin_batch(record_id, [d.token for d in audit_detections])
 
         audit_sql = sanitize_sql_for_audit(q_res.normalized_sql, dialect="postgres")
-        audit_columns = _sanitize_audit_columns(columns, dialect="postgres")
-        masked_columns_summary = {col: strat["kind"] for col, strat in col_strategies.items()}
+        audit_columns = _sanitize_audit_columns(safe_columns, dialect="postgres")
         audit_masked_columns = {
             _sanitize_audit_column_name(col, dialect="postgres"): kind
             for col, kind in masked_columns_summary.items()
@@ -2636,7 +2730,7 @@ def create_bridge_router(
 
         return {
             "datasetId": ds.dataset_id,
-            "columns": columns,
+            "columns": safe_columns,
             "rows": masked_rows[:MAX_MASKED_QUERY_ROWS],
             "rowCount": len(masked_rows),
             "truncated": q_res.truncated,
@@ -2682,8 +2776,10 @@ def create_bridge_router(
             _raise_for_engine_error(exc)
 
         columns = list(exp_res.columns)
+        _, _, known_base_cols = _build_dataset_sql_context(ds)
+        safe_export_columns = _sanitize_output_columns(columns, dialect="postgres", known_base_columns=known_base_cols)
         audit_sql = sanitize_sql_for_audit(exp_res.normalized_sql, dialect="postgres")
-        audit_columns = _sanitize_audit_columns(columns, dialect="postgres")
+        audit_columns = _sanitize_audit_columns(safe_export_columns, dialect="postgres")
         record_id = new_record_id()
 
         state.register_export(
@@ -2706,7 +2802,7 @@ def create_bridge_router(
             "outputName": safe_filename,
             "sheetName": exp_res.sheet_name,
             "rowCount": exp_res.row_count,
-            "columns": columns,
+            "columns": safe_export_columns,
             "durationMs": exp_res.duration_ms,
         }
         state.audit_store.create_record(

@@ -381,7 +381,7 @@ def _gram20(data: bytes, i: int) -> int:
 def _stands_alone(kind: str, data: bytes, a: int, b: int) -> bool:
     before = data[a - 1] if a > 0 else 0
     after = data[b] if b < len(data) else 0
-    if kind in {"PHONE", "BANK_CARD", "ID_CARD", "IBAN", "SSN", "PASSPORT", "SERIAL"}:
+    if kind in {"PHONE", "BANK_CARD", "ID_CARD", "IDENTIFIER", "IBAN", "SSN", "PASSPORT", "SERIAL"}:
         return before not in _ALNUM_BYTES and after not in _ALNUM_BYTES
     if kind in {"IP", "MAC"}:
         if before in _IP_BEFORE_BYTES or after in _IP_AFTER_BYTES:

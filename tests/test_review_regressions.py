@@ -35,9 +35,13 @@ from safe_data_daemon.config import (
 from safe_data_daemon.daemon import create_app
 from safe_data_daemon.db_service import (
     DbService,
+    SqlValidationError,
     StagingHashMismatchError,
     _infer_alias_strategies_from_sql,
+    _infer_positional_strategies_from_sql,
+    detect_sensitive_column_kind,
     sanitize_sql_for_audit,
+    validate_masked_query_predicates,
 )
 from safe_data_daemon.engine.duckdb_runner import (
     DuckDBRunner,
@@ -102,8 +106,14 @@ def test_p0_3_sql_literals_sanitized_including_pg_dollar_backslash_and_wal(tmp_p
     secret_dqs = "sqlite_dqs_secret"
     db_svc.db_query_masked(
         "prod",
-        f'SELECT id, status, salary AS s, COUNT(*) AS cnt, \'{secret_phone}\', "{secret_dqs}" FROM users WHERE phone = \'{secret_phone}\' GROUP BY id, status, salary',
+        f'SELECT id, status, salary AS s, COUNT(*) AS cnt, \'{secret_phone}\', "{secret_dqs}" FROM users WHERE status = \'active\' GROUP BY id, status, salary',
     )
+    with pytest.raises(SqlValidationError) as pred_exc:
+        db_svc.db_query_masked(
+            "prod",
+            f"SELECT COUNT(*) FROM users WHERE phone = '{secret_phone}'",
+        )
+    assert secret_phone not in str(pred_exc.value)
     db_svc.db_browse("prod", f'SELECT \'{secret_phone}\', "{secret_dqs}", id FROM users WHERE phone = "{secret_phone}"')
     db_svc.db_export_xlsx("prod", f'SELECT \'{secret_phone}\', "{secret_dqs}", id FROM users WHERE phone = "{secret_phone}"', "out.xlsx")
 
@@ -695,3 +705,197 @@ def test_p1_8_and_p1_9_excel_formula_cells_and_standalone_browse_lru(tmp_path: P
     assert standalone.get_browse_view(ids[0]) is not None
     assert standalone.get_browse_view(ids[1]) is None
     assert standalone.get_browse_view(newest) is not None
+
+
+def test_db_p0_1_p0_2_p0_3_redteam_identifiers_positional_slots_allowlist_and_predicates(tmp_path: Path) -> None:
+    """Red-team DB regression suite covering IDENTIFIER, positional strategies, counts, allowlist isolation, and predicate guards."""
+    from safe_data_daemon.audit_store import PLACEHOLDER_TOKEN_RE
+
+    assert detect_sensitive_column_kind("统一社会信用代码") == "IDENTIFIER"
+    assert detect_sensitive_column_kind("uscc") == "IDENTIFIER"
+    assert detect_sensitive_column_kind("license_no") == "IDENTIFIER"
+    assert detect_sensitive_column_kind("permit_code") == "IDENTIFIER"
+    assert detect_sensitive_column_kind("agency_code") == "IDENTIFIER"
+    assert detect_sensitive_column_kind("触发机关代码") == "IDENTIFIER"
+    assert detect_sensitive_column_kind("risk_record_id") == "IDENTIFIER"
+    assert detect_sensitive_column_kind("主体名称") == "ORG"
+    assert detect_sensitive_column_kind("触发机关") == "ORG"
+    assert detect_sensitive_column_kind("entity_name") == "ORG"
+    assert detect_sensitive_column_kind("预警类型") is None
+    assert detect_sensitive_column_kind("order_id") is None
+
+    db_a_path = tmp_path / "prod_a.sqlite3"
+    conn_a = sqlite3.connect(str(db_a_path))
+    conn_a.execute(
+        """
+        CREATE TABLE records (
+            id INTEGER PRIMARY KEY,
+            uscc TEXT,
+            license_no TEXT,
+            agency_code TEXT,
+            entity_name TEXT,
+            dept_name TEXT,
+            status TEXT,
+            risk_type TEXT
+        )
+        """
+    )
+    conn_a.execute(
+        """
+        CREATE TABLE partners (
+            id INTEGER PRIMARY KEY,
+            uscc TEXT,
+            permit_code TEXT,
+            entity_name TEXT
+        )
+        """
+    )
+    conn_a.executemany(
+        "INSERT INTO records VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (1, "911101057177434698", "SC10431011500123", "310115", "上海甲餐饮有限公司", "浦东市场监管一所", "warn", "证照临期"),
+            (2, "911101057177434698", "JY131011500202", "310115", "上海甲餐饮有限公司", "浦东市场监管一所", "active", "正常"),
+            (3, "91310000132215678W", "SC10431011500456", "110105", "北京乙食品有限公司", "朝阳市场监管二所", "warn", "超范围经营"),
+        ],
+    )
+    conn_a.executemany(
+        "INSERT INTO partners VALUES (?, ?, ?, ?)",
+        [
+            (10, " 911101057177434698 ", "SC10431011500123", "合作方甲"),
+            (11, "91440300MA5F123452", "JY440300999999", "合作方丙"),
+        ],
+    )
+    conn_a.commit()
+    conn_a.close()
+
+    db_b_path = tmp_path / "prod_b.sqlite3"
+    conn_b = sqlite3.connect(str(db_b_path))
+    conn_b.execute("CREATE TABLE records (id INTEGER PRIMARY KEY, entity_name TEXT, status TEXT)")
+    conn_b.execute("INSERT INTO records VALUES (1, '深圳保密实体有限公司', 'active')")
+    conn_b.commit()
+    conn_b.close()
+
+    cfg = load_config(data_dir=tmp_path / "data", ensure_dirs=True)
+    cfg.connections = ConnectionsConfig(
+        connections={
+            "prod_a": DatabaseConnectionConfig(name="prod_a", dialect="sqlite", read_dsn=str(db_a_path)),
+            "prod_b": DatabaseConnectionConfig(name="prod_b", dialect="sqlite", read_dsn=str(db_b_path)),
+        }
+    )
+    state = init_state(
+        cfg,
+        RuntimeInfo(
+            pid=os.getpid(),
+            port=46006,
+            bridge_token=generate_token(),
+            panel_token=generate_token(),
+            data_dir=str(cfg.data_dir),
+        ),
+    )
+    db_svc = DbService(config=cfg, state=state)
+
+    # P0-1: Strong identifiers and ORG columns are masked in DB query output
+    res_base = db_svc.db_query_masked(
+        "prod_a",
+        "SELECT id, uscc, license_no, agency_code, entity_name, dept_name, status, risk_type FROM records ORDER BY id",
+    )
+    row0 = res_base["rows"][0]
+    assert PLACEHOLDER_TOKEN_RE.fullmatch(str(row0["uscc"])) and str(row0["uscc"]).startswith("{{IDENTIFIER_")
+    assert PLACEHOLDER_TOKEN_RE.fullmatch(str(row0["license_no"])) and str(row0["license_no"]).startswith("{{IDENTIFIER_")
+    assert PLACEHOLDER_TOKEN_RE.fullmatch(str(row0["agency_code"])) and str(row0["agency_code"]).startswith("{{IDENTIFIER_")
+    assert str(row0["entity_name"]).startswith("{{ORG_")
+    assert str(row0["dept_name"]).startswith("{{ORG_")
+    assert row0["status"] == "warn"
+    assert row0["risk_type"] == "证照临期"
+    # Cross-row identical USCC maps to same deterministic placeholder
+    assert res_base["rows"][0]["uscc"] == res_base["rows"][1]["uscc"]
+    assert res_base["rows"][0]["uscc"] != res_base["rows"][2]["uscc"]
+
+    # P0-2: Positional strategy inference handles duplicate column names without count shadowing sensitive slot
+    pos = _infer_positional_strategies_from_sql(
+        "SELECT r.uscc AS val, COUNT(*) AS val FROM records r GROUP BY r.uscc",
+        ["val", "val"],
+        cfg.connections.connections["prod_a"],
+        {},
+        base_table_schemas={"records": ["id", "uscc", "license_no", "agency_code", "entity_name", "dept_name", "status", "risk_type"]},
+    )
+    assert pos[0] is not None and pos[0].get("kind") == "IDENTIFIER"
+    assert pos[1] == {"skip": True}
+
+    # P0-2: Pure counts stay numeric while MAX / STRING_AGG / SUBSTR / CAST / COUNT(DISTINCT) remain masked
+    res_agg = db_svc.db_query_masked(
+        "prod_a",
+        """
+        SELECT
+            SUM(CASE WHEN r.status = 'warn' THEN 1 ELSE 0 END) AS warn_cnt,
+            COUNT(DISTINCT r.uscc) AS distinct_cnt,
+            MAX(r.uscc) AS max_u,
+            GROUP_CONCAT(r.license_no, ',') AS agg_lic,
+            SUBSTR(r.uscc, 1, 6) AS sub_u,
+            CAST(r.agency_code AS TEXT) AS cast_agency,
+            (r.entity_name || ':' || r.uscc) AS combined
+        FROM records r
+        """,
+    )
+    agg_row = res_agg["rows"][0]
+    assert agg_row["warn_cnt"] == 2
+    assert agg_row["distinct_cnt"] != 2 and str(agg_row["distinct_cnt"]).startswith("{{")
+    for k in ("max_u", "agg_lic", "sub_u", "cast_agency", "combined"):
+        assert str(agg_row[k]).startswith("{{"), f"{k} leaked: {agg_row[k]}"
+    assert str(agg_row["combined"]).startswith("{{IDENTIFIER_")  # IDENTIFIER > ORG priority
+    dumped_agg = str(agg_row)
+    assert "911101" not in dumped_agg
+    assert "SC1043" not in dumped_agg
+    assert "310115" not in dumped_agg
+
+    # P0-2: Allowed column-to-column join with SUM(CASE WHEN COALESCE(TRIM(...)) ...) preserves count
+    res_join = db_svc.db_query_masked(
+        "prod_a",
+        """
+        SELECT SUM(CASE WHEN COALESCE(TRIM(r.uscc), '') = TRIM(p.uscc) THEN 1 ELSE 0 END) AS match_cnt
+        FROM records r
+        JOIN partners p ON TRIM(r.uscc) = TRIM(p.uscc)
+        WHERE r.uscc IS NOT NULL
+        """,
+    )
+    assert res_join["rows"][0]["match_cnt"] == 2
+
+    # P0-2: Allowlist bound strictly to (connection, source_table, source_column); bare names are ignored
+    db_svc._masking_rules_dict["table_rules"] = {"prod_a.records": {"allowed_columns": ["entity_name"]}}
+    db_svc._masking_rules_dict["allow_columns"] = ["dept_name"]
+    ok_allow = db_svc.db_query_masked("prod_a", "SELECT entity_name FROM records WHERE id = 1")
+    assert ok_allow["rows"][0]["entity_name"] == "上海甲餐饮有限公司"
+
+    # Same column name in different table, aliased from different column, or in prod_b must stay masked
+    deny_partner = db_svc.db_query_masked("prod_a", "SELECT entity_name FROM partners WHERE id = 10")
+    assert str(deny_partner["rows"][0]["entity_name"]).startswith("{{ORG_")
+    deny_alias = db_svc.db_query_masked("prod_a", "SELECT dept_name AS entity_name FROM records WHERE id = 1")
+    assert str(deny_alias["rows"][0]["entity_name"]).startswith("{{ORG_")
+    deny_conn = db_svc.db_query_masked("prod_b", "SELECT entity_name FROM records WHERE id = 1")
+    assert str(deny_conn["rows"][0]["entity_name"]).startswith("{{ORG_")
+
+    # P0-3: Predicate probes rejected pre-execution with zero sensitive literal echoed
+    bad_queries = [
+        ("SELECT COUNT(*) FROM records WHERE uscc = '911101057177434698'", "911101057177434698"),
+        ("SELECT COUNT(*) FROM records WHERE license_no LIKE 'SC1043%'", "SC1043"),
+        ("SELECT COUNT(*) FROM records WHERE dept_name GLOB '*浦东*'", "浦东"),
+        ("SELECT COUNT(*) FROM records WHERE SUBSTR(uscc, 1, 4) = '9111'", "9111"),
+        ("SELECT dept_name FROM records GROUP BY dept_name HAVING MAX(uscc) > '9100'", "9100"),
+        ("SELECT SUM(CASE WHEN uscc = '911101057177434698' THEN 1 ELSE 0 END) FROM records", "911101057177434698"),
+        ("SELECT COUNT(*) FROM records WHERE UPPER(dept_name) IN ('X_SECRET_DEPT')", "X_SECRET_DEPT"),
+        ("SELECT (uscc LIKE '91%') AS probe FROM records", "91%"),
+    ]
+    for bad_sql, secret_frag in bad_queries:
+        with pytest.raises(SqlValidationError) as exc_info:
+            db_svc.db_query_masked("prod_a", bad_sql)
+        assert secret_frag not in str(exc_info.value)
+
+    # Unaliased sensitive expression with SQL literal must not leak literal via engine-generated column name
+    res_col = db_svc.db_query_masked(
+        "prod_a",
+        "SELECT COALESCE(uscc, 'FALLBACK_911101057177434698') FROM records WHERE id = 1",
+    )
+    assert all("FALLBACK_911101057177434698" not in c for c in res_col["columns"])
+    assert res_col["columns"] == ["COALESCE(uscc, '?')"]
+    assert str(res_col["rows"][0][res_col["columns"][0]]).startswith("{{IDENTIFIER_")
+

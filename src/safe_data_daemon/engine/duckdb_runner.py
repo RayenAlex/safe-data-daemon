@@ -40,6 +40,7 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 import duckdb
 import openpyxl
 
+from ..masking.amount_rules import uscc_ok
 from .sdc_reporter import (
     DEFAULT_SDC_K,
     MIN_SDC_K,
@@ -219,6 +220,7 @@ class SensitivityKind(str, Enum):
     PERSON = "PERSON"
     PHONE = "PHONE"
     ID_CARD = "ID_CARD"
+    IDENTIFIER = "IDENTIFIER"
     BANK_CARD = "BANK_CARD"
     EMAIL = "EMAIL"
     ORG = "ORG"
@@ -649,6 +651,8 @@ _RE_CN_MOBILE = re.compile(r"^(?:\+?86[- ]?)?1[3-9]\d{9}$")
 _RE_CN_MOBILE_SEP = re.compile(r"^(?:\+?86[- ]?)?1[3-9]\d{2}[- ]\d{4}[- ]\d{4}$")
 _RE_EMAIL = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 _RE_CN_ID_18 = re.compile(r"^[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]$")
+_RE_FOOD_LICENSE = re.compile(r"^SC\d{14}$")
+_RE_STRUCTURED_CODE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{3,}[A-Za-z0-9]$")
 _RE_DIGITS_ONLY = re.compile(r"^\d+$")
 _RE_CARD_DIGITS = re.compile(r"^[\d -]{13,25}$")
 _RE_AMOUNT_STR = re.compile(
@@ -667,6 +671,64 @@ _RE_DATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("YYYY.MM.DD", re.compile(r"^\d{4}\.\d{2}\.\d{2}$")),
     ("YYYY年M月D日", re.compile(r"^\d{4}年\d{1,2}月\d{1,2}日$")),
     ("YYYYMMDD", re.compile(r"^(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$")),
+)
+
+_IDENTIFIER_HEADER_KEYWORDS: tuple[str, ...] = (
+    "统一社会信用代码",
+    "社会信用代码",
+    "信用代码",
+    "许可证号",
+    "许可证编号",
+    "许可编号",
+    "证照号",
+    "证照编号",
+    "备案号",
+    "备案编号",
+    "营业执照",
+    "执照号",
+    "注册号",
+    "登记号",
+    "风险记录id",
+    "公权力风险id",
+    "风险流水号",
+    "风险id",
+    "流水号",
+    "机关代码",
+    "区划代码",
+    "行政区划",
+    "组织机构代码",
+    "纳税人识别号",
+    "税务登记号",
+    "license_no",
+    "license_num",
+    "license_number",
+    "license_code",
+    "license_id",
+    "permit_no",
+    "permit_num",
+    "permit_number",
+    "permit_code",
+    "permit_id",
+    "credit_code",
+    "social_credit_code",
+    "uscc",
+    "org_code",
+    "agency_code",
+    "region_code",
+    "area_code",
+    "division_code",
+    "admin_code",
+    "record_id",
+    "risk_id",
+    "serial_no",
+    "serial_num",
+    "serial_number",
+    "registration_no",
+    "reg_no",
+    "filing_no",
+    "taxpayer_id",
+    "tax_id",
+    "business_license",
 )
 
 # Priority-ordered header keyword rules so compound Chinese/English headers
@@ -761,6 +823,10 @@ _HEADER_RULES: tuple[tuple[SensitivityKind, tuple[str, ...]], ...] = (
         ),
     ),
     (
+        SensitivityKind.IDENTIFIER,
+        _IDENTIFIER_HEADER_KEYWORDS,
+    ),
+    (
         SensitivityKind.REMARK,
         (
             "备注",
@@ -848,6 +914,12 @@ _HEADER_RULES: tuple[tuple[SensitivityKind, tuple[str, ...]], ...] = (
             "企业",
             "单位",
             "机构",
+            "机关",
+            "主体名称",
+            "企业名称",
+            "单位名称",
+            "机构名称",
+            "触发机关",
             "客户名称",
             "客户公司",
             "供应商",
@@ -866,6 +938,13 @@ _HEADER_RULES: tuple[tuple[SensitivityKind, tuple[str, ...]], ...] = (
             "corp",
             "corporation",
             "client_name",
+            "entity_name",
+            "subject_name",
+            "dept_name",
+            "department",
+            "agency",
+            "bureau",
+            "authority",
             "merchant",
         ),
     ),
@@ -947,18 +1026,32 @@ def _luhn_complete(prefix: str) -> str:
 
 
 def _header_keyword_match(header: str) -> tuple[SensitivityKind | None, str | None]:
-    normalized = header.strip().lower().replace(" ", "_")
-    compact = re.sub(r"[\s_\-()（）]+", "", normalized)
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", header.strip())
+    normalized = snake.lower().replace(" ", "_")
+    compact = re.sub(r"[\s_\-()（）/]+", "", normalized)
     tokens = [tok for tok in re.split(r"[\s_\-./()（）]+", normalized) if tok]
     for kind, keywords in _HEADER_RULES:
         for kw in keywords:
             if kw.isascii():
-                if kw == normalized or kw in tokens or (len(kw) >= 4 and kw in compact):
+                kw_compact = kw.replace("_", "")
+                if (
+                    kw == normalized
+                    or kw in tokens
+                    or (len(kw_compact) >= 4 and kw_compact in compact)
+                ):
                     return kind, f"header_keyword:{kw}"
             else:
                 if kw in compact:
                     return kind, f"header_keyword:{kw}"
     return None, None
+
+
+def match_strong_identifier_header(header: str) -> bool:
+    """Return True if a column header matches the shared strong-identifier rule set."""
+    if not header:
+        return False
+    kind, _ = _header_keyword_match(header)
+    return kind == SensitivityKind.IDENTIFIER
 
 
 def _detect_string_shape(text: str) -> str:
@@ -972,6 +1065,10 @@ def _detect_string_shape(text: str) -> str:
         return "CN_PHONE"
     if _is_valid_cn_id_card(stripped):
         return "CN_ID_CARD"
+    if uscc_ok(stripped):
+        return "CN_USCC"
+    if _RE_FOOD_LICENSE.match(stripped):
+        return "CN_FOOD_LICENSE"
     if stripped.startswith(("¥", "￥")):
         return "CURRENCY_CNY"
     if stripped.startswith("$"):
@@ -1047,18 +1144,26 @@ def _infer_column_profile(
 
     phone_hits = 0
     id_card_hits = 0
+    uscc_hits = 0
+    food_license_hits = 0
     bank_card_hits = 0
     email_hits = 0
     amount_hits = 0
     org_hits = 0
     addr_hits = 0
+    structured_code_hits = 0
+    prose_or_space_hits = 0
 
     for text in sample_strings:
         stripped = text.strip()
         if not stripped:
             continue
-        if _RE_CJK.search(stripped):
+        has_cjk = bool(_RE_CJK.search(stripped))
+        has_space = any(ch.isspace() for ch in stripped)
+        if has_cjk:
             cjk_hits += 1
+        if has_cjk or has_space:
+            prose_or_space_hits += 1
         if _RE_LATIN.search(stripped):
             latin_hits += 1
         if _RE_DIGITS_ONLY.match(stripped):
@@ -1066,15 +1171,21 @@ def _infer_column_profile(
 
         shape = _detect_string_shape(stripped)
         shape_counts[shape] += 1
+        is_date_val = False
         for dname, dpat in _RE_DATE_PATTERNS:
             if dpat.match(stripped):
                 date_shape_counts[dname] += 1
+                is_date_val = True
                 break
 
         if _RE_CN_MOBILE.match(stripped) or _RE_CN_MOBILE_SEP.match(stripped):
             phone_hits += 1
         elif _is_valid_cn_id_card(stripped):
             id_card_hits += 1
+        elif uscc_ok(stripped):
+            uscc_hits += 1
+        elif _RE_FOOD_LICENSE.match(stripped):
+            food_license_hits += 1
         elif _RE_EMAIL.match(stripped):
             email_hits += 1
         elif _RE_CARD_DIGITS.match(stripped):
@@ -1083,6 +1194,15 @@ def _infer_column_profile(
                 bank_card_hits += 1
         elif _RE_AMOUNT_STR.match(stripped):
             amount_hits += 1
+
+        if (
+            not has_space
+            and not has_cjk
+            and not is_date_val
+            and _RE_STRUCTURED_CODE.match(stripped)
+            and any(ch.isdigit() for ch in stripped)
+        ):
+            structured_code_hits += 1
 
         if len(stripped) >= 4 and _RE_ORG_SUFFIX.search(stripped):
             org_hits += 1
@@ -1152,6 +1272,8 @@ def _infer_column_profile(
     if sample_n > 0:
         candidates: list[tuple[SensitivityKind, float, str]] = [
             (SensitivityKind.ID_CARD, id_card_hits / sample_n, "value_pattern:cn_id_card"),
+            (SensitivityKind.IDENTIFIER, uscc_hits / sample_n, "value_pattern:cn_uscc"),
+            (SensitivityKind.IDENTIFIER, food_license_hits / sample_n, "value_pattern:cn_food_license"),
             (SensitivityKind.PHONE, phone_hits / sample_n, "value_pattern:cn_phone"),
             (SensitivityKind.EMAIL, email_hits / sample_n, "value_pattern:email"),
             (SensitivityKind.BANK_CARD, bank_card_hits / sample_n, "value_pattern:luhn_card"),
@@ -1170,17 +1292,51 @@ def _infer_column_profile(
             and header_kind is None
             and duckdb_type == "VARCHAR"
             and median_length is not None
-            and median_length >= 16
+            and median_length >= 12
             and (distinct_count / max(non_null_count, 1)) >= 0.5
         ):
-            value_kind = SensitivityKind.REMARK
-            value_conf = 0.65
-            reasons.append("value_pattern:free_text_remark")
+            is_shape_code = (
+                dominant_shape is not None
+                and dominant_shape not in {
+                    "CJK_TEXT",
+                    "LATIN_TEXT",
+                    "MIXED_TEXT",
+                    "EMAIL",
+                    "CN_PHONE",
+                    "CN_ID_CARD",
+                    "CN_USCC",
+                    "CN_FOOD_LICENSE",
+                    "CURRENCY_CNY",
+                    "CURRENCY_USD",
+                    "AMOUNT_CN_UNIT",
+                    "AMOUNT_CN_WORDS",
+                    "AMOUNT_K",
+                }
+                and not any(dominant_shape == dname for dname, _ in _RE_DATE_PATTERNS)
+                and " " not in dominant_shape
+                and "?" not in dominant_shape
+                and ("9" in dominant_shape or "_" in dominant_shape or "-" in dominant_shape)
+            )
+            code_ratio = structured_code_hits / sample_n
+            prose_ratio = prose_or_space_hits / sample_n
+            if (is_shape_code and prose_ratio < 0.2) or (code_ratio >= 0.7 and prose_ratio < 0.2):
+                value_kind = SensitivityKind.IDENTIFIER
+                value_conf = 0.75
+                reasons.append("value_pattern:structured_identifier")
+            elif median_length >= 16:
+                value_kind = SensitivityKind.REMARK
+                value_conf = 0.65
+                reasons.append("value_pattern:free_text_remark")
 
-    # Resolve final sensitivity
+    # Resolve final sensitivity (heuristic ADDRESS/REMARK values must not override explicit semantic headers like ORG/PERSON)
     sensitivity: SensitivityKind | None = None
     confidence = 0.0
-    if value_kind is not None and value_conf >= 0.7:
+    _strong_value_override = value_kind is not None and value_conf >= 0.7 and not (
+        header_kind is not None
+        and header_kind != SensitivityKind.REMARK
+        and value_kind in {SensitivityKind.ADDRESS, SensitivityKind.REMARK}
+    )
+    if _strong_value_override:
         sensitivity = value_kind
         confidence = min(0.99, value_conf + (0.1 if header_kind == value_kind else 0.0))
     elif header_kind is not None:
@@ -1555,6 +1711,16 @@ def _synth_single_value(profile: ColumnProfile, rng: random.Random, idx: int) ->
         return bool((idx + rng.randint(0, 1)) % 2 == 0)
 
     if dtype in {"BIGINT", "DOUBLE"}:
+        if (
+            dtype == "BIGINT"
+            and profile.sensitivity == SensitivityKind.IDENTIFIER
+            and profile.dominant_shape
+            and set(profile.dominant_shape) == {"9"}
+        ):
+            width = len(profile.dominant_shape)
+            if width == 1:
+                return rng.randint(1, 9)
+            return int(str(rng.randint(1, 9)) + "".join(str(rng.randint(0, 9)) for _ in range(width - 1)))
         scale = profile.numeric_scale or {
             "sign": "non_negative",
             "magnitudeMin": 1,
@@ -1612,6 +1778,23 @@ def _synth_single_value(profile: ColumnProfile, rng: random.Random, idx: int) ->
         day = (idx % 25) + 1
         body17 = f"110101{year:04d}{month:02d}{day:02d}{idx + 1:03d}"
         return body17 + _cn_id_check_digit(body17)
+
+    if sens == SensitivityKind.IDENTIFIER:
+        shape = profile.dominant_shape
+        if shape == "CN_USCC":
+            return f"91000000MA{(idx + 1):07d}X"
+        if shape == "CN_FOOD_LICENSE":
+            return f"SC101000000{(idx + 1):05d}"
+        if shape and shape not in {
+            "CJK_TEXT",
+            "LATIN_TEXT",
+            "MIXED_TEXT",
+            "EMAIL",
+            "CN_PHONE",
+            "CN_ID_CARD",
+        }:
+            return _synth_from_shape(shape, rng, idx)
+        return f"SYN-ID-{(idx + 1):06d}"
 
     if sens == SensitivityKind.BANK_CARD:
         card_len = 19 if (target_len is not None and target_len >= 18) else 16
@@ -1723,7 +1906,12 @@ def synthesize_dummy_twin(
         if (
             col.is_enum_like
             and col.enum_cardinality is not None
-            and col.sensitivity not in {SensitivityKind.REMARK, SensitivityKind.ID_CARD, SensitivityKind.BANK_CARD}
+            and col.sensitivity not in {
+                SensitivityKind.REMARK,
+                SensitivityKind.ID_CARD,
+                SensitivityKind.BANK_CARD,
+                SensitivityKind.IDENTIFIER,
+            }
         ):
             pool_size = max(1, min(col.enum_cardinality, num_rows))
             seen_tokens: set[Any] = set()
@@ -2054,11 +2242,13 @@ def _connect_offline_duckdb(
 
 
 _RE_SINGLE_QUOTED_LITERAL = re.compile(r"'(?:''|[^'])*'")
+_RE_LONG_DIGIT_OR_HEX_LITERAL = re.compile(r"\b(?:0[xX][0-9a-fA-F]{4,}|\d{6,})\b")
 
 
 def _sanitize_duckdb_error(exc: Exception) -> str:
-    """Redact single-quoted literals from DuckDB errors to prevent error-based value leaks."""
-    return _RE_SINGLE_QUOTED_LITERAL.sub("'<redacted>'", str(exc))
+    """Redact single-quoted literals and long numeric/hex values from DuckDB errors."""
+    msg = _RE_SINGLE_QUOTED_LITERAL.sub("'<redacted>'", str(exc))
+    return _RE_LONG_DIGIT_OR_HEX_LITERAL.sub("<redacted>", msg)
 
 
 def _execute_with_timeout(

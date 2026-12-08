@@ -99,6 +99,27 @@ def make_shape(kind: str, value: str, *, session_key: bytes) -> str:
         tag = "".join("ABCDEFGHJKLMNPQRSTUVWXYZ"[seed[i] % 24] for i in range(4))
         return f"示例{tag}公司" if norm_kind == "ORG" else f"示例{tag}"
 
+    if norm_kind == "IDENTIFIER":
+        out_chars = []
+        for idx_c, ch in enumerate(value[:24]):
+            b = seed[idx_c % len(seed)]
+            if "0" <= ch <= "9":
+                out_chars.append(str((b + idx_c) % 10))
+            elif "A" <= ch <= "Z":
+                out_chars.append("ABCDEFGHJKLMNPQRSTUVWXYZ"[(b + idx_c) % 24])
+            elif "a" <= ch <= "z":
+                out_chars.append("abcdefghjkmnpqrstuvwxyz"[(b + idx_c) % 23])
+            elif ch in "-_./":
+                out_chars.append(ch)
+            else:
+                out_chars.append("X")
+        shaped = "".join(out_chars)
+        if shaped and shaped != value:
+            return shaped
+        tag = "".join("ABCDEFGHJKLMNPQRSTUVWXYZ"[seed[i] % 24] for i in range(4))
+        digits = "".join(str(seed[4 + i] % 10) for i in range(6))
+        return f"ID_{tag}_{digits}"
+
     if norm_kind == "AMOUNT":
         num = 100 + (int.from_bytes(seed[:2], "big") % 900)
         if value.startswith(("￥", "¥", "$", "€", "£")):

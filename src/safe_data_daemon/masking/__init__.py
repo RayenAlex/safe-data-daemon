@@ -6,6 +6,7 @@ from .amount_rules import (
     luhn_ok,
     real_email_ok,
     scan_static_and_amount_rules,
+    uscc_ok,
 )
 from .guard_onnx import (
     BIO_LABELS,
@@ -121,6 +122,7 @@ __all__ = [
     "scan_static_and_amount_rules",
     "should_drop_number_or_id",
     "snake_word",
+    "uscc_ok",
     "utf16_to_char_offsets",
     "utf8_byte_to_char_offsets",
     "words_only",

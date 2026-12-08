@@ -80,6 +80,26 @@ def chinese_id_ok(value: str) -> bool:
     return value[17].upper() == _ID_CHECK[total % 11]
 
 
+_USCC_CHARS = "0123456789ABCDEFGHJKLMNPQRTUWXY"
+_USCC_CHAR_MAP = {ch: idx for idx, ch in enumerate(_USCC_CHARS)}
+_USCC_WEIGHTS = (1, 3, 9, 27, 19, 26, 16, 17, 20, 29, 25, 13, 8, 24, 10, 30, 28)
+_RE_USCC_STRUCT = re.compile(r"^[1-9ANY][0-9A-HJ-NPQRTUWXY]\d{6}[0-9A-HJ-NPQRTUWXY]{10}$")
+
+
+def uscc_ok(value: str) -> bool:
+    """Validate 18-char Chinese Unified Social Credit Code (GB 32100 mod-31)."""
+    if len(value) != 18 or not _RE_USCC_STRUCT.match(value):
+        return False
+    total = 0
+    for idx in range(17):
+        code = _USCC_CHAR_MAP.get(value[idx])
+        if code is None:
+            return False
+        total += code * _USCC_WEIGHTS[idx]
+    check_idx = (31 - (total % 31)) % 31
+    return value[17] == _USCC_CHARS[check_idx]
+
+
 def luhn_ok(value: str) -> bool:
     """Validate 15-19 digit bank card number using the Luhn checksum."""
     digits = [int(ch) for ch in value if "0" <= ch <= "9"]
@@ -435,6 +455,10 @@ _CJK_KEY_NAMES = (
     r"密钥|密鑰|秘钥|秘鑰|私钥|私鑰|金钥|金鑰|令牌|权杖|權杖|授权码|授權碼|"
     r"秘密鍵|トークン|シークレット|APIキー|アクセスキー|토큰|비밀키|API 키|API키"
 )
+_IDENT_CODE_NAMES = (
+    r"(?:触发)?机关代码|(?:行政)?区划代码|行政区划|组织机构代码|机构代码|"
+    r"org[_-]?code|agency[_-]?code|region[_-]?code|area[_-]?code|division[_-]?code"
+)
 _SECRET_CH = r"[A-Za-z0-9_\-./+=~!@#%^&*]"
 
 
@@ -580,6 +604,28 @@ _RULES: tuple[_RuleDef, ...] = (
         pattern=re.compile(r"[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]"),
         bound=_ALNUM,
         ok=chinese_id_ok,
+    ),
+    _RuleDef(
+        kind="IDENTIFIER",
+        detector="static_rule",
+        pattern=re.compile(r"[1-9ANY][0-9A-HJ-NPQRTUWXY]\d{6}[0-9A-HJ-NPQRTUWXY]{10}"),
+        bound=_ALNUM,
+        ok=uscc_ok,
+    ),
+    _RuleDef(
+        kind="IDENTIFIER",
+        detector="static_rule",
+        pattern=re.compile(r"SC\d{14}"),
+        bound=_ALNUM,
+    ),
+    _RuleDef(
+        kind="IDENTIFIER",
+        detector="static_rule",
+        pattern=re.compile(
+            rf"(?i)(?:{_IDENT_CODE_NAMES})(?:\\?[\"'])?(?:[ \t]*(?:[:：=][ \t]*|[为為是][ \t]*[:：]?[ \t]*)|[ \t]+)(?:\\?[\"“「'])?(\d{{6}})(?!\d)"
+        ),
+        group=1,
+        bound=_ALNUM,
     ),
     _RuleDef(
         kind="PHONE",

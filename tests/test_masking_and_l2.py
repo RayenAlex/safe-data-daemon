@@ -18,6 +18,8 @@ from safe_data_daemon.engine.duckdb_runner import (
     L1PolicyViolationError,
     L2ExtractSpec,
     L2FailClosedError,
+    SensitivityKind,
+    synthesize_dummy_twin,
 )
 from safe_data_daemon.engine.l2_extract_worker import (
     L2ColumnSchema,
@@ -47,6 +49,7 @@ from safe_data_daemon.masking import (
     should_drop_number_or_id,
     utf16_to_char_offsets,
     utf8_byte_to_char_offsets,
+    uscc_ok,
     zh_name_spans,
     zh_nick,
     zh_total,
@@ -806,4 +809,112 @@ def test_l2_worker_multibatch_concurrency_and_retry_recovery(tmp_path: Path) -> 
         conn.close()
     assert vals[0] == (1, "101元")
     assert vals[-1] == (25, "125元")
+
+
+def test_p0_1_uscc_food_license_agency_code_and_duckdb_identifier_profile(tmp_path: Path) -> None:
+    """Verify GB 32100 USCC mod-31, SC+14 food license, contextual agency code, and IDENTIFIER profiling."""
+    valid_uscc_1 = "911101057177434698"
+    valid_uscc_2 = "91310000132215678W"
+    valid_uscc_3 = "91440300MA5F123452"
+    invalid_uscc = "91110105717743469A"
+    assert uscc_ok(valid_uscc_1) is True
+    assert uscc_ok(valid_uscc_2) is True
+    assert uscc_ok(valid_uscc_3) is True
+    assert uscc_ok(invalid_uscc) is False
+    assert uscc_ok("91110105717743469") is False
+
+    text = (
+        f"信用代码 {valid_uscc_1} / 错码 {invalid_uscc} / 粘连 X{valid_uscc_1}；"
+        f"食品生产许可证 SC10431011500123 / 超长 SC104310115001239 / 粘连 ASC10431011500123；"
+        f"触发机关代码 310115，行政区划：110105，抽检数量 310115 件。"
+    )
+    hits = scan_static_and_amount_rules(text)
+    ident_vals = [h.value for h in hits if h.kind == "IDENTIFIER"]
+
+    assert valid_uscc_1 in ident_vals
+    assert invalid_uscc not in ident_vals
+    assert f"X{valid_uscc_1}" not in ident_vals
+    assert "SC10431011500123" in ident_vals
+    assert "SC104310115001239" not in ident_vals
+    assert "ASC10431011500123" not in ident_vals
+    assert "310115" in ident_vals
+    assert "110105" in ident_vals
+    # Standalone 310115 after "抽检数量" must NOT be captured
+    assert ident_vals.count("310115") == 1
+
+    # Profile production-like workbook in DuckDBRunner: ensure strong IDENTIFIER & ORG vs REMARK vs enum
+    import io
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "公权力导出"
+    headers = [
+        "统一社会信用代码",
+        "许可证号/备案号",
+        "许可证编号",
+        "风险记录ID",
+        "公权力风险ID（流水号）",
+        "触发机关代码",
+        "主体名称",
+        "触发机关",
+        "预警类型",
+        "field_x",
+        "notes",
+    ]
+    ws.append(headers)
+    for idx in range(1, 13):
+        uscc = valid_uscc_1 if idx % 3 == 1 else (valid_uscc_2 if idx % 3 == 2 else valid_uscc_3)
+        ws.append(
+            [
+                uscc,
+                f"SC10431011500{100 + idx}" if idx % 2 == 1 else f"JY131011500{200 + idx}",
+                f"LIC-2026-{idx:04d}",
+                f"REC-9900-{idx:04d}",
+                f"SN-20260401-{idx:05d}",
+                f"31011{idx % 10}",
+                f"上海示例餐饮管理第{idx}有限公司",
+                f"上海市浦东新区市场监督管理局第{idx}所",
+                "证照临期" if idx % 2 == 0 else "超范围经营",
+                f"CODE-AB-{1000 + idx}",
+                f"第{idx}条现场巡查发现主体台账记录完整，建议后续跟进复查核验情况并归档保存。",
+            ]
+        )
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    src_xlsx = tmp_path / "prod_schema.xlsx"
+    src_xlsx.write_bytes(buf.getvalue())
+    runner = DuckDBRunner(tmp_path / "duckdb_store")
+    ingest = runner.ingest_xlsx(src_xlsx, dataset_id="ds_00000003")
+
+    # Check column profiles from DuckDBRunner (ColumnProfile list on SheetMetadata)
+    sheet_meta = ingest.sheets[0]
+    by_col = {p.name: p.sensitivity for p in sheet_meta.columns}
+    for ident_col in (
+        "统一社会信用代码",
+        "许可证号/备案号",
+        "许可证编号",
+        "风险记录ID",
+        "公权力风险ID（流水号）",
+        "触发机关代码",
+        "field_x",
+    ):
+        assert by_col[ident_col] == SensitivityKind.IDENTIFIER, f"{ident_col} got {by_col[ident_col]}"
+
+    assert by_col["主体名称"] == SensitivityKind.ORG
+    assert by_col["触发机关"] == SensitivityKind.ORG
+    assert by_col["预警类型"] is None
+    assert by_col["notes"] == SensitivityKind.REMARK
+
+    # Dummy Twin must synthesize non-original synthetic codes with matching shape
+    twin_rows = synthesize_dummy_twin(sheet_meta, dataset_id="ds_00000003", num_rows=5)
+    assert len(twin_rows) == 5
+    orig_usccs = {valid_uscc_1, valid_uscc_2, valid_uscc_3}
+    for trow in twin_rows:
+        assert trow["统一社会信用代码"] not in orig_usccs
+        assert len(str(trow["统一社会信用代码"])) == 18
+        assert trow["field_x"] != ""
+        assert not str(trow["field_x"]).startswith("CODE-AB-1001")
+
 
