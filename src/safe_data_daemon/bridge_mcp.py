@@ -1,4 +1,4 @@
-"""Stateless stdio MCP Bridge for safe-data-daemon (discovery-only, 8 canonical tools)."""
+"""Stateless stdio MCP Bridge for safe-data-daemon (discovery-only, 9 canonical tools)."""
 
 from __future__ import annotations
 
@@ -39,6 +39,7 @@ CANONICAL_TOOL_NAMES: tuple[str, ...] = (
     "xlsx_inspect_dummy",
     "xlsx_browse",
     "xlsx_query_masked",
+    "xlsx_export_xlsx",
     "xlsx_run_pipeline",
 )
 
@@ -89,7 +90,7 @@ def ensure_utf8_stdio() -> None:
 
 
 def build_tool_definitions() -> list[types.Tool]:
-    """Return the 8 canonical FR-2 MCP tools (never exposes staging_commit)."""
+    """Return the 9 canonical FR-2 MCP tools (never exposes staging_commit)."""
     return [
         types.Tool(
             name="db_schema",
@@ -264,6 +265,37 @@ def build_tool_definitions() -> list[types.Tool]:
             },
         ),
         types.Tool(
+            name="xlsx_export_xlsx",
+            description=(
+                "Execute a single read-only DuckDB SELECT / WITH query against an uploaded .xlsx dataset's "
+                "raw_<sheet> tables (e.g., multi-sheet JOIN, adding/cleaning columns, filtering) and stream "
+                "the transformed result directly to a new .xlsx file in the daemon Vault (no DB connection "
+                "required). Returns opaque exportId and summary only (zero business rows, disk paths, or URLs); "
+                "the user downloads the exported .xlsx from T3 Code's Masking Records panel."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "dataset_id": {"type": "string", "description": "Opaque dataset ID (ds_...)."},
+                    "sql": {
+                        "type": "string",
+                        "description": "Single-statement read-only DuckDB SELECT / WITH query reading raw_<sheet> tables.",
+                    },
+                    "output_name": {
+                        "type": "string",
+                        "default": "export.xlsx",
+                        "description": "Suggested download filename ending in .xlsx.",
+                    },
+                    "sheet_spec": {
+                        "type": "object",
+                        "description": "Optional worksheet formatting metadata (e.g. sheet_name).",
+                    },
+                },
+                "required": ["dataset_id", "sql"],
+                "additionalProperties": False,
+            },
+        ),
+        types.Tool(
             name="xlsx_run_pipeline",
             description=(
                 "Execute a DuckDB SQL transformation pipeline in test_dummy or stage_real mode. "
@@ -403,6 +435,18 @@ def sanitize_tool_result(tool_name: str, payload: Mapping[str, Any]) -> dict[str
             "durationMs": payload.get("durationMs", 0),
         }
 
+    if tool_name == "xlsx_export_xlsx":
+        return {
+            "ok": bool(payload.get("ok", True)),
+            "exportId": payload.get("exportId"),
+            "datasetId": payload.get("datasetId"),
+            "outputName": payload.get("outputName"),
+            "sheetName": payload.get("sheetName"),
+            "rowCount": int(payload.get("rowCount", 0)),
+            "columns": list(payload.get("columns", [])),
+            "durationMs": payload.get("durationMs", 0),
+        }
+
     if tool_name == "xlsx_run_pipeline":
         raw_stats = payload.get("stats") or {}
         stats = {
@@ -535,6 +579,7 @@ class DaemonBridgeClient:
             "db_export_xlsx",
             "xlsx_browse",
             "xlsx_query_masked",
+            "xlsx_export_xlsx",
             "xlsx_run_pipeline",
         }:
             body.setdefault("agent", self.agent)

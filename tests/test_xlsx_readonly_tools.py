@@ -84,6 +84,7 @@ def test_bridge_mcp_exposes_xlsx_readonly_tools_and_enforces_whitelists() -> Non
     assert tool_names == set(CANONICAL_TOOL_NAMES)
     assert "xlsx_browse" in tool_names
     assert "xlsx_query_masked" in tool_names
+    assert "xlsx_export_xlsx" in tool_names
 
     dirty_browse = {
         "browseId": "brw_1234567890abcdef",
@@ -119,6 +120,34 @@ def test_bridge_mcp_exposes_xlsx_readonly_tools_and_enforces_whitelists() -> Non
     assert clean_masked["rowCount"] == 30
     assert "url" not in clean_masked
     assert all("filePath" not in row for row in clean_masked["rows"])
+
+    dirty_export = {
+        "ok": True,
+        "exportId": "exp_1234567890abcdef",
+        "datasetId": "ds_1234567890abcdef",
+        "outputName": "joined.xlsx",
+        "sheetName": "公权力导出",
+        "rowCount": 12,
+        "columns": ["公权力风险ID（流水号）", "触发机关"],
+        "durationMs": 9,
+        "downloadUrl": "http://127.0.0.1:9999/exports/exp_1234567890abcdef/download?ticket=secret",
+        "filePath": "/secret/vault/exports/exp_1234567890abcdef.xlsx",
+        "rows": [["RISK-001", "杭州市监督管理局"]],
+    }
+    clean_export = sanitize_tool_result("xlsx_export_xlsx", dirty_export)
+    assert set(clean_export.keys()) == {
+        "ok",
+        "exportId",
+        "datasetId",
+        "outputName",
+        "sheetName",
+        "rowCount",
+        "columns",
+        "durationMs",
+    }
+    assert "downloadUrl" not in clean_export
+    assert "filePath" not in clean_export
+    assert "rows" not in clean_export
 
 
 def test_xlsx_query_masked_masks_apikey_with_alias_propagation_and_allows_reveal(tmp_path: Path) -> None:
@@ -327,3 +356,144 @@ def test_xlsx_browse_registers_local_plaintext_view_without_db_connection(tmp_pa
     assert len(browse_recs) == 1
     assert browse_recs[0]["status"] == "browsed"
     assert browse_recs[0]["dataset_id"] == ds_id
+
+
+def _make_multisheet_join_xlsx_bytes() -> bytes:
+    wb = openpyxl.Workbook()
+    ws_main = wb.active
+    assert ws_main is not None
+    ws_main.title = "公权力导出"
+    ws_main.append(["公权力风险ID（流水号）", "当事人", "风险说明"])
+    ws_main.append(["RISK-2026-001", "张三", "=SUM(1,2) 特殊标注"])
+    ws_main["C2"].data_type = "s"
+    ws_main.append(["RISK-2026-002", "李四", "普通风险记录"])
+    ws_main.append(["RISK-2026-003", "王五", "无匹配记录"])
+
+    ws_ref = wb.create_sheet("sheet1")
+    ws_ref.append(["公权力风险ID（流水号）", "触发机关"])
+    ws_ref.append(["RISK-2026-001", "浙江省某监督机关A"])
+    ws_ref.append(["RISK-2026-002", "杭州市某审查机关B"])
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def test_xlsx_export_xlsx_joins_sheets_and_downloads_via_onetime_ticket_zero_plaintext(tmp_path: Path) -> None:
+    client, panel_headers, bridge_headers = _create_client(tmp_path)
+    ds_id = _upload_xlsx(
+        client,
+        panel_headers,
+        _make_multisheet_join_xlsx_bytes(),
+        filename="公权力风险台账.xlsx",
+    )
+
+    inspect_resp = client.post(
+        "/bridge/tools/xlsx_inspect_dummy",
+        headers=bridge_headers,
+        json={"dataset_id": ds_id},
+    )
+    assert inspect_resp.status_code == 200, inspect_resp.text
+    sheet_tables = {s["sheetName"]: s["tableName"] for s in inspect_resp.json()["sheets"]}
+    main_tbl = sheet_tables["公权力导出"]
+    ref_tbl = sheet_tables["sheet1"]
+
+    join_sql = f"""
+    SELECT
+      m."公权力风险ID（流水号）",
+      m."当事人",
+      m."风险说明",
+      r."触发机关"
+    FROM "{main_tbl}" m
+    LEFT JOIN "{ref_tbl}" r
+      ON m."公权力风险ID（流水号）" = r."公权力风险ID（流水号）"
+    ORDER BY m."row_id"
+    """
+    exp_resp = client.post(
+        "/bridge/tools/xlsx_export_xlsx",
+        headers=bridge_headers,
+        json={
+            "dataset_id": ds_id,
+            "sql": join_sql,
+            "output_name": "公权力导出_含触发机关.xlsx",
+            "sheet_spec": {"sheet_name": "公权力导出"},
+            "agent": "antigravity",
+        },
+    )
+    assert exp_resp.status_code == 200, exp_resp.text
+    exp_body = exp_resp.json()
+    assert set(exp_body.keys()) == {
+        "ok",
+        "exportId",
+        "datasetId",
+        "outputName",
+        "sheetName",
+        "rowCount",
+        "columns",
+        "durationMs",
+    }
+    assert exp_body["ok"] is True
+    assert exp_body["datasetId"] == ds_id
+    assert exp_body["outputName"] == "公权力导出_含触发机关.xlsx"
+    assert exp_body["sheetName"] == "公权力导出"
+    assert exp_body["rowCount"] == 3
+    assert exp_body["columns"] == ["公权力风险ID（流水号）", "当事人", "风险说明", "触发机关"]
+
+    # Zero sensitive business values or disk paths returned to agent
+    serialized_body = json.dumps(exp_body, ensure_ascii=False)
+    for canary in ("浙江省某监督机关A", "杭州市某审查机关B", "RISK-2026-001", str(tmp_path)):
+        assert canary not in serialized_body
+
+    export_id = exp_body["exportId"]
+
+    # bridge_token cannot mint download tickets
+    deny_ticket = client.post(f"/exports/{export_id}/ticket", headers=bridge_headers)
+    assert deny_ticket.status_code == 403
+
+    # panel_token mints one-time ticket and downloads transformed .xlsx
+    ticket_resp = client.post(f"/exports/{export_id}/ticket", headers=panel_headers)
+    assert ticket_resp.status_code == 200, ticket_resp.text
+    ticket = ticket_resp.json()["ticket"]
+
+    dl_resp = client.get(f"/exports/{export_id}/download?ticket={ticket}", headers=panel_headers)
+    assert dl_resp.status_code == 200, dl_resp.text
+    wb = openpyxl.load_workbook(io.BytesIO(dl_resp.content))
+    assert wb.sheetnames == ["公权力导出"]
+    ws = wb["公权力导出"]
+    rows = [list(r) for r in ws.iter_rows(values_only=True)]
+    assert rows == [
+        ["公权力风险ID（流水号）", "当事人", "风险说明", "触发机关"],
+        ["RISK-2026-001", "张三", "=SUM(1,2) 特殊标注", "浙江省某监督机关A"],
+        ["RISK-2026-002", "李四", "普通风险记录", "杭州市某审查机关B"],
+        ["RISK-2026-003", "王五", "无匹配记录", None],
+    ]
+    # Formula-like text cell is stored strictly as string to prevent Excel formula injection
+    assert ws["C2"].data_type == "s"
+
+    # One-time ticket cannot be replayed
+    replay_resp = client.get(f"/exports/{export_id}/download?ticket={ticket}", headers=panel_headers)
+    assert replay_resp.status_code == 401
+
+    # Audit record recorded under source="xlsx" with export_id & zero plaintext in SQLite
+    recs_resp = client.get("/records?source=xlsx", headers=panel_headers)
+    assert recs_resp.status_code == 200
+    export_recs = [r for r in recs_resp.json()["records"] if r.get("export_id") == export_id]
+    assert len(export_recs) == 1
+    assert export_recs[0]["status"] == "export_ready"
+    assert export_recs[0]["dataset_id"] == ds_id
+
+    audit_db_bytes = (tmp_path / "daemon_home" / "audit.sqlite3").read_bytes()
+    for canary in ("浙江省某监督机关A", "杭州市某审查机关B", "RISK-2026-001"):
+        assert canary.encode("utf-8") not in audit_db_bytes
+
+    # SQL sandbox still blocks writes & external reads
+    for bad_sql in (
+        f'DELETE FROM "{main_tbl}"',
+        "SELECT * FROM read_csv_auto('/etc/passwd')",
+    ):
+        bad = client.post(
+            "/bridge/tools/xlsx_export_xlsx",
+            headers=bridge_headers,
+            json={"dataset_id": ds_id, "sql": bad_sql},
+        )
+        assert bad.status_code == 400

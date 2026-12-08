@@ -56,6 +56,7 @@ from .db_service import (
     _luhn_valid,
     _sanitize_audit_column_name,
     _sanitize_audit_columns,
+    _sanitize_export_filename,
     detect_sensitive_column_kind,
     sanitize_sql_for_audit,
 )
@@ -91,6 +92,7 @@ from .masking import (
 from .state import (
     DaemonState,
     DatasetRecord,
+    ExportRecord,
     StagingHashMismatchError,
     StagingRecord,
     StagingStateConflictError,
@@ -236,6 +238,16 @@ class XlsxQueryMaskedToolRequest(BaseModel):
     dataset_id: str = Field(..., min_length=4, max_length=64)
     sql: str = Field(..., min_length=1)
     limit: int = Field(default=30, ge=1)
+    agent: str = Field(default="mcp", min_length=1, max_length=64)
+
+
+class XlsxExportXlsxToolRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: str = Field(..., min_length=4, max_length=64)
+    sql: str = Field(..., min_length=1)
+    output_name: str = Field(default="export.xlsx", min_length=1, max_length=255)
+    sheet_spec: dict[str, Any] | None = None
     agent: str = Field(default="mcp", min_length=1, max_length=64)
 
 
@@ -2633,6 +2645,105 @@ def create_bridge_router(
             "recordId": record_id,
             "durationMs": q_res.duration_ms,
         }
+
+    @router.post("/tools/xlsx_export_xlsx")
+    def bridge_xlsx_export_xlsx(
+        payload: XlsxExportXlsxToolRequest,
+        request: Request,
+        _role: Any = Depends(bridge_auth),
+    ) -> dict[str, Any]:
+        state = _get_daemon_state(request)
+        runner = _get_duckdb_runner(request)
+
+        ds = state.get_dataset(payload.dataset_id)
+        if ds is None or not ds.duckdb_path.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "dataset_not_found", "message": f"Dataset '{payload.dataset_id}' not found"},
+            )
+
+        safe_filename = _sanitize_export_filename(payload.output_name)
+        raw_sheet = str((payload.sheet_spec or {}).get("sheet_name") or (payload.sheet_spec or {}).get("title") or "Export")
+        sheet_title = re.sub(r"[\[\]:*?/\\]", "_", raw_sheet.strip())[:31] or "Export"
+
+        state.config.vault_exports_dir.mkdir(parents=True, exist_ok=True)
+        export_id = f"exp_{secrets.token_hex(8)}"
+        export_path = state.config.vault_exports_dir / f"{export_id}.xlsx"
+
+        try:
+            exp_res = runner.export_query_to_xlsx(
+                dataset_id=ds.dataset_id,
+                duckdb_sql=payload.sql,
+                export_path=export_path,
+                sheet_name=sheet_title,
+                duckdb_path=ds.duckdb_path,
+            )
+        except EngineError as exc:
+            _raise_for_engine_error(exc)
+
+        columns = list(exp_res.columns)
+        audit_sql = sanitize_sql_for_audit(exp_res.normalized_sql, dialect="postgres")
+        audit_columns = _sanitize_audit_columns(columns, dialect="postgres")
+        record_id = new_record_id()
+
+        state.register_export(
+            ExportRecord(
+                export_id=export_id,
+                connection=f"{ds.filename} ({ds.dataset_id})",
+                file_path=export_path,
+                download_filename=safe_filename,
+                row_count=exp_res.row_count,
+                columns=columns,
+                duration_ms=float(exp_res.duration_ms),
+                audit_record_id=record_id,
+            )
+        )
+
+        model_payload = {
+            "ok": True,
+            "exportId": export_id,
+            "datasetId": ds.dataset_id,
+            "outputName": safe_filename,
+            "sheetName": exp_res.sheet_name,
+            "rowCount": exp_res.row_count,
+            "columns": columns,
+            "durationMs": exp_res.duration_ms,
+        }
+        state.audit_store.create_record(
+            AuditRecord(
+                record_id=record_id,
+                source="xlsx",
+                dataset_id=ds.dataset_id,
+                export_id=export_id,
+                target_name=f"{ds.filename} · {safe_filename}",
+                agent=payload.agent,
+                policy_version=state.config.masking_rules.policy_version,
+                tier=ds.tier,
+                status="export_ready",
+                summary=f"xlsx_export_xlsx · {exp_res.row_count} 行 · 0 字节出网",
+                steps=[
+                    FlowStep(step=1, label="本地转换", detail=f"{ds.filename} · {exp_res.row_count} 行", status="done"),
+                    FlowStep(step=2, label="全列隔离", detail=f"不进入模型上下文 · {exp_res.duration_ms}ms", status="done"),
+                    FlowStep(step=3, label="本机写表", detail=safe_filename, status="done"),
+                    FlowStep(step=4, label="仅回摘要", detail=f"{payload.agent} 只收到行数与列名", status="done"),
+                    FlowStep(step=5, label="全端可下载", detail="一次性票据单源流式下载", status="done"),
+                ],
+                metadata={
+                    "tool": "xlsx_export_xlsx",
+                    "dataset_id": ds.dataset_id,
+                    "sql": audit_sql,
+                    "output_name": safe_filename,
+                    "sheet_name": exp_res.sheet_name,
+                    "columns": audit_columns,
+                    "row_count": exp_res.row_count,
+                    "duration_ms": exp_res.duration_ms,
+                    "model_payload": {**model_payload, "columns": audit_columns},
+                },
+            )
+        )
+
+        # Strict FR-2 whitelist: opaque exportId ONLY (zero disk paths, zero capability URLs).
+        return model_payload
 
     return router
 

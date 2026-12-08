@@ -521,6 +521,18 @@ class ReadOnlyQueryResult:
     raw_tables: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class XlsxExportQueryResult:
+    """Result of streaming a read-only DuckDB query directly to an `.xlsx` export file."""
+
+    columns: tuple[str, ...]
+    row_count: int
+    sheet_name: str
+    duration_ms: int
+    normalized_sql: str
+    raw_tables: tuple[str, ...]
+
+
 # ---------------------------------------------------------------------------
 # Opaque ID, Identifier & Canonical Hash Helpers
 # ---------------------------------------------------------------------------
@@ -2629,6 +2641,111 @@ class DuckDBRunner:
             columns=out_columns,
             rows=out_rows,
             truncated=truncated,
+            duration_ms=duration_ms,
+            normalized_sql=normalized.sql,
+            raw_tables=tuple(raw_tables),
+        )
+
+    def export_query_to_xlsx(
+        self,
+        *,
+        dataset_id: str,
+        duckdb_sql: str,
+        export_path: Path,
+        sheet_name: str = "Export",
+        duckdb_path: Path | None = None,
+        max_rows: int | None = None,
+        batch_size: int = 2000,
+    ) -> XlsxExportQueryResult:
+        """Stream a validated read-only DuckDB query over raw_* tables directly to `.xlsx`."""
+        validate_opaque_id(dataset_id, _RE_OPAQUE_DATASET_ID, "dataset_id")
+        db_path = duckdb_path if duckdb_path is not None else self._dataset_duckdb_path(dataset_id)
+        if not db_path.is_file():
+            raise PipelineExecutionError(f"Dataset Vault DuckDB does not exist: {dataset_id}")
+
+        from openpyxl.cell import WriteOnlyCell
+
+        row_cap = max(1, int(max_rows if max_rows is not None else self.limits.max_rows_per_sheet))
+        clean_sheet_name = re.sub(r"[\[\]:*?/\\]", "_", (sheet_name or "Export").strip())[:31] or "Export"
+        export_path.parent.mkdir(parents=True, exist_ok=True)
+
+        def _serialize_export_value(value: Any) -> Any:
+            if value is None or isinstance(value, (bool, int, float, str)):
+                return value
+            if isinstance(value, _decimal.Decimal):
+                return float(value) if value % 1 else int(value)
+            if isinstance(value, (_dt.datetime, _dt.date, _dt.time)):
+                return value.isoformat()
+            if isinstance(value, (bytes, bytearray, memoryview)):
+                return bytes(value).hex()
+            return str(value)
+
+        t0 = time.perf_counter()
+        ro_conn = _connect_offline_duckdb(
+            db_path,
+            read_only=True,
+            memory_limit=self.memory_limit,
+            threads=self.threads,
+            lock_config=True,
+        )
+        row_count = 0
+        out_columns: tuple[str, ...] = ()
+        wb: openpyxl.Workbook | None = None
+        try:
+            raw_tables = self._list_raw_tables(ro_conn)
+            normalized = validate_and_normalize_sql(duckdb_sql, allowed_tables=raw_tables)
+            cursor = _execute_with_timeout(ro_conn, normalized.sql, self.query_timeout_seconds)
+            description = cursor.description or []
+            out_columns = tuple(str(col[0]) for col in description)
+
+            wb = openpyxl.Workbook(write_only=True)
+            ws = wb.create_sheet(title=clean_sheet_name)
+
+            def _safe_excel_cell(value: Any) -> Any:
+                serialized = _serialize_export_value(value)
+                if isinstance(serialized, str):
+                    cell = WriteOnlyCell(ws, value=serialized)
+                    cell.data_type = "s"
+                    return cell
+                return serialized
+
+            ws.append([_safe_excel_cell(col) for col in out_columns])
+            fetch_size = max(1, int(batch_size))
+            while True:
+                batch = cursor.fetchmany(fetch_size)
+                if not batch:
+                    break
+                for row in batch:
+                    row_count += 1
+                    if row_count > row_cap:
+                        raise IngestLimitError(
+                            f"Export row count exceeds limit {row_cap}"
+                        )
+                    ws.append([_safe_excel_cell(v) for v in row])
+
+            wb.save(export_path)
+            wb.close()
+            wb = None
+        except Exception:
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
+            if export_path.exists():
+                try:
+                    export_path.unlink()
+                except OSError:
+                    pass
+            raise
+        finally:
+            ro_conn.close()
+
+        duration_ms = int((time.perf_counter() - t0) * 1000)
+        return XlsxExportQueryResult(
+            columns=out_columns,
+            row_count=row_count,
+            sheet_name=clean_sheet_name,
             duration_ms=duration_ms,
             normalized_sql=normalized.sql,
             raw_tables=tuple(raw_tables),
