@@ -1,4 +1,4 @@
-"""Stateless stdio MCP Bridge for safe-data-daemon (discovery-only, 9 canonical tools)."""
+"""Stateless stdio MCP Bridge for safe-data-daemon (discovery-only, 10 canonical tools)."""
 
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ DEFAULT_TOOL_TIMEOUT_SECONDS = 120.0
 DEFAULT_HEALTH_TIMEOUT_SECONDS = 2.0
 
 CANONICAL_TOOL_NAMES: tuple[str, ...] = (
+    "db_list_connections",
     "db_schema",
     "db_browse",
     "db_query_masked",
@@ -41,6 +42,10 @@ CANONICAL_TOOL_NAMES: tuple[str, ...] = (
     "xlsx_query_masked",
     "xlsx_export_xlsx",
     "xlsx_run_pipeline",
+)
+
+_CONNECTION_ARG_DESCRIPTION = (
+    "Configured database connection name. Call db_list_connections first to discover the available connection names."
 )
 
 _FORBIDDEN_OUTPUT_KEYS: frozenset[str] = frozenset(
@@ -90,8 +95,26 @@ def ensure_utf8_stdio() -> None:
 
 
 def build_tool_definitions() -> list[types.Tool]:
-    """Return the 9 canonical FR-2 MCP tools (never exposes staging_commit)."""
+    """Return the 10 canonical FR-2 MCP tools (never exposes staging_commit)."""
     return [
+        types.Tool(
+            name="db_list_connections",
+            description=(
+                "List the database connections configured in safe-data-daemon and available to this agent, so a "
+                "connection name never has to be guessed. Returns only connections[{name, dialect, "
+                "hasWriteCredential}] and count (zero hosts, ports, users, credentials, DSNs, or paths). "
+                "Call this FIRST, before db_schema, db_query_masked, db_browse, db_export_xlsx, or "
+                "xlsx_run_pipeline, and pass a returned name as connection / target_connection. "
+                "count == 0 means no database connection is configured: do not guess names, ask the user to "
+                "configure read-only connections in connections.local.yaml and reload the daemon."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": False,
+            },
+        ),
         types.Tool(
             name="db_schema",
             description=(
@@ -103,7 +126,7 @@ def build_tool_definitions() -> list[types.Tool]:
                 "properties": {
                     "connection": {
                         "type": "string",
-                        "description": "Configured database connection name.",
+                        "description": _CONNECTION_ARG_DESCRIPTION,
                     },
                     "table": {
                         "type": "string",
@@ -123,7 +146,10 @@ def build_tool_definitions() -> list[types.Tool]:
             input_schema={
                 "type": "object",
                 "properties": {
-                    "connection": {"type": "string", "description": "Configured database connection name."},
+                    "connection": {
+                        "type": "string",
+                        "description": _CONNECTION_ARG_DESCRIPTION,
+                    },
                     "sql": {"type": "string", "description": "Single-statement SELECT / WITH / EXPLAIN query."},
                     "max_rows": {
                         "type": "integer",
@@ -146,7 +172,10 @@ def build_tool_definitions() -> list[types.Tool]:
             input_schema={
                 "type": "object",
                 "properties": {
-                    "connection": {"type": "string", "description": "Configured database connection name."},
+                    "connection": {
+                        "type": "string",
+                        "description": _CONNECTION_ARG_DESCRIPTION,
+                    },
                     "sql": {"type": "string", "description": "Single-statement SELECT / WITH / EXPLAIN query."},
                     "limit": {
                         "type": "integer",
@@ -169,7 +198,10 @@ def build_tool_definitions() -> list[types.Tool]:
             input_schema={
                 "type": "object",
                 "properties": {
-                    "connection": {"type": "string", "description": "Configured database connection name."},
+                    "connection": {
+                        "type": "string",
+                        "description": _CONNECTION_ARG_DESCRIPTION,
+                    },
                     "sql": {"type": "string", "description": "Single-statement SELECT / WITH / EXPLAIN query."},
                     "output_name": {
                         "type": "string",
@@ -309,7 +341,12 @@ def build_tool_definitions() -> list[types.Tool]:
                         "type": "string",
                         "description": "Single-statement DuckDB SELECT / WITH SQL reading raw_<sheet> tables.",
                     },
-                    "target_connection": {"type": "string", "description": "Target DB connection name."},
+                    "target_connection": {
+                        "type": "string",
+                        "description": (
+                            "Target DB connection name. Call db_list_connections first to discover the available connection names."
+                        ),
+                    },
                     "target_table": {"type": "string", "description": "Target DB table name."},
                     "write_mode": {
                         "type": "string",
@@ -359,6 +396,18 @@ def _strip_forbidden_keys(value: Any) -> Any:
 
 def sanitize_tool_result(tool_name: str, payload: Mapping[str, Any]) -> dict[str, Any]:
     """Enforce Slice 1 FR-2 canonical output whitelist per tool (zero URLs/paths/raw rows)."""
+    if tool_name == "db_list_connections":
+        connections = [
+            {
+                "name": item.get("name"),
+                "dialect": item.get("dialect"),
+                "hasWriteCredential": bool(item.get("hasWriteCredential", False)),
+            }
+            for item in (payload.get("connections") or [])
+            if isinstance(item, Mapping)
+        ]
+        return _strip_forbidden_keys({"connections": connections, "count": len(connections)})
+
     if tool_name == "db_schema":
         cleaned_tables = []
         for tbl in payload.get("tables", []):
@@ -638,7 +687,8 @@ class DaemonBridgeClient:
 _SAFE_MCP_ERROR_TEMPLATES: dict[str, str] = {
     "DAEMON_UNAVAILABLE": "safe-data-daemon is unavailable. Start it via T3 Server or `safe-data-daemon start`.",
     "INVALID_TOOL": "Requested tool is not permitted by safe-data-mcp-bridge.",
-    "CONNECTION_NOT_FOUND": "Requested database connection is not configured in safe-data-daemon.",
+    "CONNECTION_NOT_FOUND": "Requested database connection is not configured in safe-data-daemon. Call db_list_connections first to inspect configured connection names.",
+    "NO_CONNECTIONS_CONFIGURED": "No database connections are configured in safe-data-daemon. Configure read-only connections in connections.local.yaml and reload the daemon.",
     "SQL_VALIDATION_ERROR": "SQL query rejected by read-only safety validator.",
     "SQL_VALIDATION_FAILED": "SQL query rejected by read-only safety validator.",
     "SQL_EXECUTION_FAILED": "SQL query execution failed safely; check syntax and column names.",

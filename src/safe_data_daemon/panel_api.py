@@ -275,6 +275,10 @@ class ApproveCommitRequest(BaseModel):
         return data
 
 
+class DbListConnectionsToolRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
 class DbSchemaToolRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1929,6 +1933,26 @@ def create_bridge_router(
 ) -> APIRouter:
     bridge_auth = require_bridge_auth or _default_require_bridge_auth
     router = APIRouter(prefix="/bridge")
+
+    @router.post("/tools/db_list_connections")
+    def bridge_db_list_connections(
+        payload: DbListConnectionsToolRequest,
+        request: Request,
+        _role: Any = Depends(bridge_auth),
+    ) -> dict[str, Any]:
+        db_service = _get_db_service(request)
+        # Built field by field on purpose: a new key on DbService.list_connections()
+        # must never reach the agent through this route without an explicit decision.
+        connections = [
+            {
+                "name": item["name"],
+                "dialect": item["dialect"],
+                "readOnly": True,
+                "hasWriteCredential": bool(item["hasWriteCredential"]),
+            }
+            for item in db_service.list_connections()
+        ]
+        return {"connections": connections, "count": len(connections)}
 
     @router.post("/tools/db_schema")
     def bridge_db_schema(

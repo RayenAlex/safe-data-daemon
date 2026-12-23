@@ -2298,6 +2298,18 @@ class ConnectionNotFoundError(DbServiceError):
         )
 
 
+class NoConnectionsConfiguredError(ConnectionNotFoundError):
+    """No connection is configured at all, as opposed to an unknown alias among configured ones."""
+
+    def __init__(self) -> None:
+        DbServiceError.__init__(
+            self,
+            "No database connections are configured in safe-data-daemon",
+            status_code=404,
+            code="NO_CONNECTIONS_CONFIGURED",
+        )
+
+
 class WriteCredentialNotConfiguredError(DbServiceError):
     def __init__(self, connection: str) -> None:
         super().__init__(
@@ -2784,6 +2796,8 @@ class DbService:
         ]
 
     def _get_config(self, connection: str) -> ConnectionConfig:
+        if not self._connections:
+            raise NoConnectionsConfiguredError()
         cfg = self._connections.get(connection)
         if cfg is None:
             raise ConnectionNotFoundError(connection)
