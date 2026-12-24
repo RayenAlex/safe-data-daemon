@@ -20,6 +20,9 @@ from typing import Any, Literal
 import httpx
 import uvicorn
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from filelock import FileLock, Timeout as FileLockTimeout
 
 from . import __version__
@@ -35,6 +38,7 @@ from .config import (
     utc_now_iso,
     write_runtime_info,
 )
+from .db_service import DbService
 from .engine.l2_extract_worker import L2DedupCache, L2ExtractWorker
 from .masking import AstrLinkGuardRunner, MaskingPipeline
 from .state import DaemonState, init_state, reset_state
@@ -195,6 +199,18 @@ def require_any_auth(request: Request) -> AuthRole:
     return _authenticate_request(request, allowed_roles=("panel", "bridge"))
 
 
+async def _validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """422 details without the submitted input.
+
+    Pydantic reports the whole body as the `input` of a missing-field error, so the default response
+    would echo a connection password straight back to the client.
+    """
+    errors = [
+        {key: value for key, value in error.items() if key != "input"} for error in exc.errors() if isinstance(error, dict)
+    ]
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
+
+
 # ---------------------------------------------------------------------------
 # FastAPI App Factory & Clean Optional Router Mounting
 # ---------------------------------------------------------------------------
@@ -302,11 +318,15 @@ def create_app(
         openapi_url=None,
         lifespan=_lifespan,
     )
+    app.add_exception_handler(RequestValidationError, _validation_error_handler)
     app.state.daemon = state
     app.state.guard_runner = guard_runner
     app.state.masking_pipeline = masking_pipeline
     app.state.l2_dedup_cache = l2_dedup_cache
     app.state.l2_extract_worker = l2_worker
+    # One service from the start: it owns the connection table and the lock over connections.local.yaml.
+    # Built lazily, first requests arriving together could end up with one each.
+    app.state.db_service = DbService(state=state)
 
     @app.get("/health")
     def health(

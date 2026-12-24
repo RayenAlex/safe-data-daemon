@@ -12,6 +12,8 @@ import secrets
 import stat
 import sys
 import tempfile
+import urllib.parse
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -31,6 +33,9 @@ ENV_ALLOW_WSL_MNT_VAR = "SAFE_DATA_DAEMON_ALLOW_WSL_MNT"
 LOOPBACK_HOST = "127.0.0.1"
 _WSL_MNT_RE = re.compile(r"^/mnt/[a-zA-Z](/|$)")
 _ENV_PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+# A password typed in the panel may name a variable of this namespace and nothing else. Any other ${ENV_VAR}
+# in a form field is taken literally, so a form can never make the daemon read the rest of the host's environment.
+PANEL_SECRET_ENV_PREFIX = "SAFE_DATA_DB_"
 
 DEFAULT_SENSITIVE_COLUMN_PATTERNS: list[str] = [
     r"(?i)(^|_)(phone|mobile|tel|telephone|cell)(_|$|\d)",
@@ -169,6 +174,234 @@ def _expand_env_vars(value: Any) -> Any:
     return value
 
 
+class ConnectionDsnExpansionError(ConfigValidationError):
+    """A ${ENV_VAR} of a DSN whose value cannot be put where the DSN has it without changing what the DSN says."""
+
+
+_URL_DSN_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+# A host and port as a URL spells them. No driver here reads percent-encoding back out of them, so an environment
+# variable may only supply plain text there.
+_HOST_OR_PORT_RE = re.compile(r"(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])?(?::[0-9]{1,5})?")
+# The database in the path of a MySQL URL, which pymysql reads as written.
+_DATABASE_NAME_RE = re.compile(r"[\w.$-]+")
+# One unquoted value of a PostgreSQL keyword string, as libpq ends it.
+_BARE_KEYWORD_VALUE_RE = re.compile(r"[^ \t\n\v\f\r'\\=]*")
+_KEYWORD_SEPARATORS = " \t\n\v\f\r"
+_DSN_KEYS = ("read_dsn", "write_dsn")
+
+
+def _dsn_refused(variable: str | None, what: str) -> ConnectionDsnExpansionError:
+    # The variable's name, never its value: it is a password as often as not.
+    which = f"{variable} " if variable else ""
+    return ConnectionDsnExpansionError(
+        f"the environment variable {which}in a connection DSN {what}; "
+        "rewrite the DSN so that it does not need one there"
+    )
+
+
+# How a value goes into one place of a DSN: (variable, value) -> text.
+_Place = Callable[[str, str], str]
+
+
+def _percent_encode(variable: str, value: str) -> str:
+    # surrogateescape hands back the bytes a non-UTF-8 environment variable was read from, so that the driver
+    # receives them exactly as before instead of failing to encode the DSN.
+    return urllib.parse.quote(value.encode("utf-8", "surrogateescape"), safe="")
+
+
+def _escape_quoted_keyword_value(variable: str, value: str) -> str:
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _plain_text(pattern: re.Pattern[str], what: str) -> _Place:
+    def place(variable: str, value: str) -> str:
+        if not pattern.fullmatch(value):
+            raise _dsn_refused("${" + variable + "}", what)
+        return value
+
+    return place
+
+
+def _expand_in(text: str, place: _Place) -> str:
+    """`text` with each of its ${ENV_VAR} replaced by the variable's value as `place` writes it."""
+    runs = _ENV_PLACEHOLDER_RE.split(text)  # the odd runs are the variable names
+    return "".join(
+        run if index % 2 == 0 else place(run, os.environ.get(run, "")) for index, run in enumerate(runs)
+    )
+
+
+def _cut(text: str, at: str) -> tuple[str, str, str]:
+    """`text` up to its first character of `at`, that character, and the rest (the character is "" at the end)."""
+    positions = [index for char in at if (index := text.find(char)) >= 0]
+    if not positions:
+        return text, "", ""
+    index = min(positions)
+    return text[:index], text[index], text[index + 1 :]
+
+
+def _expand_query(query: str) -> str:
+    """A URL query with its values' ${ENV_VAR} percent-encoded: every driver that reads a query decodes them."""
+    pieces = []
+    for piece in query.split("&"):
+        key, equals, value = piece.partition("=")
+        if placeholder := _ENV_PLACEHOLDER_RE.search(key):
+            raise _dsn_refused(placeholder.group(0), "may not name a URL parameter")
+        pieces.append(key + equals + _expand_in(value, _percent_encode))
+    return "&".join(pieces)
+
+
+def _expand_url_dsn(dialect: str, raw: str) -> str:
+    prefix = _URL_DSN_RE.match(raw)
+    authority, separator, tail = _cut(raw[prefix.end() :], "/?" if dialect == "postgresql" else "/?#")
+    tail = separator + tail
+    account, at_sign, host_port = "", "", authority
+    if "@" in authority:
+        if placeholder := (_ENV_PLACEHOLDER_RE.search(authority) if authority.count("@") > 1 else None):
+            # libpq ends the account at the first '@', Python's urlparse at the last one.
+            raise _dsn_refused(placeholder.group(0), "in the account of a URL that holds more than one '@' cannot be placed")
+        account, host_port = authority.rsplit("@", 1)
+        at_sign = "@"
+    user, colon, password = account.partition(":")
+    account = _expand_in(user, _percent_encode) + colon + _expand_in(password, _percent_encode)
+    host_port = _expand_in(host_port, _plain_text(_HOST_OR_PORT_RE, "may only supply a hostname, an address, or a port"))
+    path, question, rest = _cut(tail, "?" if dialect == "postgresql" else "?#")
+    query, hash_sign, fragment = rest, "", ""
+    if dialect == "postgresql":
+        # libpq reads no fragment: there a '#' goes on being part of the path or of the query.
+        path = _expand_in(path, _percent_encode)
+    else:
+        path = _expand_in(path, _plain_text(_DATABASE_NAME_RE, "may only supply a plain database name"))
+        # Python's urlparse ends the query at a '#'.
+        if question == "#":  # no query: the fragment follows the path directly
+            question, query, hash_sign, fragment = "", "", "#", rest
+        else:
+            query, hash_sign, fragment = _cut(rest, "#")
+        fragment = _expand_in(fragment, _percent_encode)
+    return (
+        raw[: prefix.end()]
+        + account
+        + at_sign
+        + host_port
+        + path
+        + question
+        + (_expand_query(query) if question else query)
+        + hash_sign
+        + fragment
+    )
+
+
+def _expand_conninfo_dsn(raw: str) -> str:
+    """A PostgreSQL keyword string, each ${ENV_VAR} escaped for the value libpq reads it in."""
+    out: list[str] = []
+    index, end = 0, len(raw)
+    while index < end:
+        if raw[index] in _KEYWORD_SEPARATORS:
+            out.append(raw[index])
+            index += 1
+            continue
+        # The parameter name ends at whitespace or '='; libpq allows whitespace around the '='.
+        stop = index
+        while stop < end and raw[stop] != "=" and raw[stop] not in _KEYWORD_SEPARATORS:
+            if raw.startswith("\\", stop):
+                stop += 2
+                continue
+            if placeholder := _ENV_PLACEHOLDER_RE.match(raw, stop):
+                raise _dsn_refused(placeholder.group(0), "may not name a connection parameter")
+            stop += 1
+        out.append(raw[index:stop])
+        index = stop
+        while index < end and raw[index] in _KEYWORD_SEPARATORS:
+            out.append(raw[index])
+            index += 1
+        if index >= end:
+            break
+        if raw[index] == "=":
+            out.append("=")
+            index += 1
+            while index < end and raw[index] in _KEYWORD_SEPARATORS:
+                out.append(raw[index])
+                index += 1
+        if index >= end:
+            break
+        if raw[index] == "'":
+            closing = index + 1
+            while closing < end:
+                if raw.startswith("\\", closing):
+                    closing += 2
+                    continue
+                if raw[closing] == "'":
+                    break
+                closing += 1
+            out.append("'" + _expand_in(raw[index + 1 : closing], _escape_quoted_keyword_value))
+            index = min(closing + 1, end)
+            if closing < end:
+                out.append("'")
+        else:
+            stop = index
+            while stop < end and raw[stop] not in _KEYWORD_SEPARATORS:
+                stop += 1
+            out.append(
+                _expand_in(
+                    raw[index:stop],
+                    _plain_text(_BARE_KEYWORD_VALUE_RE, "in an unquoted connection parameter may only supply a single word"),
+                )
+            )
+            index = stop
+    return "".join(out)
+
+
+def _expand_file_uri(raw: str) -> str:
+    """A sqlite `file:` URI, whose path and query values SQLite reads percent-decoded."""
+    path, question, query = _cut(raw[len("file:") :], "?")
+    return "file:" + _expand_in(path, _percent_encode) + question + (_expand_query(query) if question else "")
+
+
+def _assert_libpq_reads_the_same_target(template: str, expanded: str) -> None:
+    """libpq must read `expanded` as `template`, except for the parameters that held a ${ENV_VAR}.
+
+    The encoding above already keeps every value inside its own parameter. This asks libpq itself, so that a
+    mistake in it refuses the DSN instead of sending a connection elsewhere.
+    """
+    from psycopg.conninfo import conninfo_to_dict
+
+    try:
+        before, after = conninfo_to_dict(template), conninfo_to_dict(expanded)
+    except Exception:
+        # Not libpq's to read, before or after: the connection attempt reports that.
+        return
+    for key, value in before.items():
+        if not _ENV_PLACEHOLDER_RE.search(value) and after.get(key) != value:
+            raise _dsn_refused(None, f"would change the connection parameter '{key}', which it is not written in")
+    if set(after) - set(before):
+        raise _dsn_refused(None, "would add a connection parameter")
+
+
+def expand_dsn_env_vars(dialect: str, raw: str) -> str:
+    """`raw` with its ${ENV_VAR} expanded, each value put as the driver reads that part of the DSN.
+
+    A value is text, never syntax: percent-encoded where the driver decodes it (a URL's user, password, path,
+    and query values), escaped inside a quoted keyword value. Where the driver would read it as written (a
+    host, a port, a MySQL database, an unquoted keyword value) it has to be plain, or the DSN is refused: a
+    password holding '@', '/', ':' or '?' must neither send the connection to another host nor turn up as
+    part of one. A variable that is not set expands to "".
+    """
+    if not _ENV_PLACEHOLDER_RE.search(raw):
+        return raw
+    candidate = raw.strip()
+    if dialect == "sqlite":
+        return _expand_file_uri(candidate) if candidate.startswith("file:") else _expand_env_vars(raw)  # opened as a plain path
+    if _URL_DSN_RE.match(candidate):
+        expanded = _expand_url_dsn(dialect, candidate)
+        if dialect == "postgresql":
+            _assert_libpq_reads_the_same_target(candidate, expanded)
+        return expanded
+    if dialect == "postgresql":
+        expanded = _expand_conninfo_dsn(raw)
+        _assert_libpq_reads_the_same_target(raw, expanded)
+        return expanded
+    raise _dsn_refused(None, f"is not a recognized {dialect} URL DSN")
+
+
 def generate_token() -> str:
     """Generate a cryptographically secure 256-bit (64 hex chars) bearer token."""
     return secrets.token_hex(32)
@@ -234,19 +467,21 @@ def classify_token(token: str | None, runtime_info: RuntimeInfo) -> Literal["pan
     return None
 
 
-def write_runtime_info(path: Path, info: RuntimeInfo) -> None:
-    """Atomically write runtime.json with strict 0600 permissions on POSIX."""
+def _atomic_write_private(path: Path, payload: bytes, *, tmp_prefix: str) -> None:
+    """Atomically replace a credential file: same-directory temp file, 0600, fsync, then os.replace.
+
+    Readers only ever see the previous or the next complete file, and no other user can read the
+    temp file that briefly holds the secrets.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     _chmod_posix(path.parent, 0o700)
 
-    payload = json.dumps(info.model_dump(mode="json"), indent=2, sort_keys=True).encode("utf-8")
-
-    fd, tmp_name = tempfile.mkstemp(prefix=".runtime-", suffix=".tmp", dir=str(path.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=tmp_prefix, suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
-        if os.name == "posix":
-            os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as handle:
+            if os.name == "posix":
+                os.fchmod(handle.fileno(), 0o600)
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
@@ -258,6 +493,12 @@ def write_runtime_info(path: Path, info: RuntimeInfo) -> None:
         except OSError:
             pass
         raise
+
+
+def write_runtime_info(path: Path, info: RuntimeInfo) -> None:
+    """Atomically write runtime.json with strict 0600 permissions on POSIX."""
+    payload = json.dumps(info.model_dump(mode="json"), indent=2, sort_keys=True).encode("utf-8")
+    _atomic_write_private(path, payload, tmp_prefix=".runtime-")
 
 
 def read_runtime_info(path: Path) -> RuntimeInfo | None:
@@ -378,6 +619,76 @@ class ConnectionsConfig(BaseModel):
 
     def get_connection(self, name: str) -> DatabaseConnectionConfig | None:
         return self.connections.get(name)
+
+
+CONNECTION_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+
+
+def _unset_if_blank(value: Any) -> Any:
+    return value.strip() or None if isinstance(value, str) else value
+
+
+def _unset_if_empty(value: Any) -> Any:
+    # Unlike a text field, a secret keeps its surrounding whitespace.
+    return value or None if isinstance(value, str) else value
+
+
+class ConnectionFormRequest(BaseModel):
+    """Shared form fields of the panel's connection requests; blank means "not provided"."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    host: str | None = Field(default=None, max_length=255)
+    port: int | None = Field(default=None, ge=1, le=65535)
+    database: str | None = Field(default=None, max_length=255)
+    user: str | None = Field(default=None, max_length=128)
+    password: str | None = Field(default=None, max_length=4096, repr=False)
+    sqlite_path: str | None = Field(default=None, alias="sqlitePath", max_length=4096)
+
+    @field_validator("host", "database", "user", "sqlite_path", mode="before")
+    @classmethod
+    def _blank_text_is_unset(cls, value: Any) -> Any:
+        return _unset_if_blank(value)
+
+    @field_validator("password", mode="before")
+    @classmethod
+    def _empty_secret_is_unset(cls, value: Any) -> Any:
+        return _unset_if_empty(value)
+
+
+class ConnectionUpsertRequest(ConnectionFormRequest):
+    """POST /connections body. Passwords are write-only: they are stored, never echoed back."""
+
+    name: str = Field(min_length=1, max_length=64, pattern=CONNECTION_NAME_PATTERN)
+    previous_name: str | None = Field(default=None, alias="previousName", min_length=1, max_length=256)
+    dialect: Literal["mysql", "postgresql", "sqlite"]
+    write_user: str | None = Field(default=None, alias="writeUser", max_length=128)
+    write_password: str | None = Field(default=None, alias="writePassword", max_length=4096, repr=False)
+    clear_write_credential: bool = Field(default=False, alias="clearWriteCredential")
+    max_rows_browse: int | None = Field(default=None, alias="maxRowsBrowse", ge=1, le=50_000)
+    query_timeout_seconds: int | None = Field(default=None, alias="queryTimeoutSeconds", ge=1, le=300)
+
+    @field_validator("previous_name", "write_user", mode="before")
+    @classmethod
+    def _blank_extra_text_is_unset(cls, value: Any) -> Any:
+        return _unset_if_blank(value)
+
+    @field_validator("write_password", mode="before")
+    @classmethod
+    def _empty_write_secret_is_unset(cls, value: Any) -> Any:
+        return _unset_if_empty(value)
+
+
+class ConnectionTestRequest(ConnectionFormRequest):
+    """POST /connections/test body: a saved connection by name, or an unsaved form draft."""
+
+    existing_name: str | None = Field(default=None, alias="existingName", min_length=1, max_length=256)
+    dialect: Literal["mysql", "postgresql", "sqlite"] | None = None
+
+    @field_validator("existing_name", mode="before")
+    @classmethod
+    def _blank_existing_name_is_unset(cls, value: Any) -> Any:
+        return _unset_if_blank(value)
 
 
 class TableMaskingRule(BaseModel):
@@ -556,11 +867,49 @@ def _load_yaml_file(path: Path, *, expand_env: bool = True) -> Any:
     return loaded
 
 
-def load_connections_config(path: Path) -> ConnectionsConfig:
-    """Load config/connections.local.yaml (warning if permissions are too open)."""
+def expand_connections_env(connections: ConnectionsConfig) -> ConnectionsConfig:
+    """These connections as the daemon loads them: ${ENV_VAR} expanded, a DSN the way its driver reads it."""
+    document = _expand_env_vars(
+        {
+            "connections": {
+                name: {key: value for key, value in entry.model_dump(mode="json").items() if key not in _DSN_KEYS}
+                for name, entry in connections.connections.items()
+            }
+        }
+    )
+    for name, expanded in document["connections"].items():
+        stored = connections.connections[name]
+        for key in _DSN_KEYS:
+            if getattr(stored, key):
+                try:
+                    expanded[key] = expand_dsn_env_vars(stored.dialect, getattr(stored, key))
+                except ConnectionDsnExpansionError as exc:
+                    raise ConnectionDsnExpansionError(f"connection '{name}', {key}: {exc}") from None
+    return ConnectionsConfig.model_validate(document)
+
+
+def load_connections_config(path: Path, *, expand_env: bool = True) -> ConnectionsConfig:
+    """Load config/connections.local.yaml (warning if permissions are too open).
+
+    expand_env=False returns the file as written, so a read-modify-write cycle can keep
+    ${ENV_VAR} placeholders instead of baking the expanded secret back into the file.
+    """
     _warn_if_overpermissive(path)
-    raw = _load_yaml_file(path, expand_env=True)
-    return ConnectionsConfig.model_validate(raw)
+    connections = ConnectionsConfig.model_validate(_load_yaml_file(path, expand_env=False))
+    return expand_connections_env(connections) if expand_env else connections
+
+
+def write_connections_config(path: Path, connections: ConnectionsConfig) -> None:
+    """Atomically write config/connections.local.yaml with strict 0600 permissions on POSIX."""
+    document = {
+        "connections": {
+            name: entry.model_dump(mode="json", exclude_none=True) for name, entry in connections.connections.items()
+        }
+    }
+    # width keeps every credential on one line; allow_unicode stores non-ASCII secrets and paths readable.
+    body = yaml.safe_dump(document, sort_keys=False, allow_unicode=True, default_flow_style=False, width=4096)
+    payload = ("# safe-data-daemon connections. May hold credentials: keep this file private.\n" + body).encode("utf-8")
+    _atomic_write_private(path, payload, tmp_prefix=".connections-")
 
 
 def load_masking_rules_config(path: Path) -> MaskingRulesConfig:

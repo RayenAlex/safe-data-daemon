@@ -8,19 +8,23 @@ import decimal
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import urllib.parse
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
 import sqlglot
+import yaml
+from pydantic import ValidationError
 from sqlglot import exp as sql_exp
 
 from .audit_store import (
@@ -32,20 +36,36 @@ from .audit_store import (
     RevealResult,
 )
 from .config import (
+    ConfigValidationError,
+    ConnectionDsnExpansionError,
+    ConnectionFormRequest,
     ConnectionsConfig,
+    ConnectionTestRequest,
+    ConnectionUpsertRequest,
     DaemonConfig,
     DatabaseConnectionConfig,
     MaskingRulesConfig,
+    PANEL_SECRET_ENV_PREFIX,
+    _ENV_PLACEHOLDER_RE,
+    _URL_DSN_RE,
+    expand_connections_env,
+    expand_dsn_env_vars,
+    load_connections_config,
+    write_connections_config,
 )
 from .engine.duckdb_runner import compute_staging_hash, match_strong_identifier_header
 from .masking.amount_rules import scan_static_and_amount_rules
 from .state import BrowseViewRecord, DaemonState, ExportRecord
+
+logger = logging.getLogger(__name__)
 
 MAX_MASKED_QUERY_ROWS = 30
 DEFAULT_BROWSE_MAX_ROWS = 500
 HARD_BROWSE_MAX_ROWS = 5000
 EXPORT_FETCH_BATCH_SIZE = 500
 IDEMPOTENCY_TABLE = "_safe_data_commits"
+CONNECTION_TEST_TIMEOUT_SECONDS = 8
+CONNECTION_TEST_ERROR_MAX_CHARS = 300
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # Match PostgreSQL scan.l dollar-quote tag grammar: ASCII ident chars plus any non-ASCII char (including combining marks).
@@ -2338,6 +2358,26 @@ class StagingHashMismatchError(DbServiceError):
         super().__init__(message, status_code=409, code="staging_hash_mismatch")
 
 
+class StagingTargetChangedError(DbServiceError):
+    def __init__(self, staging_id: str, connection: str) -> None:
+        super().__init__(
+            f"Staging '{staging_id}' was not prepared for the write target that connection '{connection}' "
+            "has now; run the pipeline again",
+            status_code=409,
+            code="staging_target_changed",
+        )
+
+
+class WriteTargetUnreadableError(DbServiceError):
+    def __init__(self, connection: str) -> None:
+        super().__init__(
+            f"The write target of connection '{connection}' cannot be read from its configuration; "
+            "fix its write DSN in connections.local.yaml before staging rows for it",
+            status_code=409,
+            code="write_target_unreadable",
+        )
+
+
 class NonTransactionalEngineError(DbServiceError):
     def __init__(self, table: str, engine: str) -> None:
         super().__init__(
@@ -2350,6 +2390,25 @@ class NonTransactionalEngineError(DbServiceError):
 class CommitExecutionError(DbServiceError):
     def __init__(self, message: str) -> None:
         super().__init__(message, status_code=409, code="commit_execution_failed")
+
+
+class ConnectionConfigInvalidError(DbServiceError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=400, code="invalid_connection_config")
+
+
+class ConnectionAlreadyExistsError(DbServiceError):
+    def __init__(self, connection: str) -> None:
+        super().__init__(
+            f"A connection named '{connection}' already exists",
+            status_code=409,
+            code="connection_already_exists",
+        )
+
+
+class ConnectionsConfigUnreadableError(DbServiceError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=409, code="connections_config_unreadable")
 
 
 @dataclass(slots=True)
@@ -2374,18 +2433,14 @@ class ConnectionConfig:
         if isinstance(raw, cls):
             return raw
         if isinstance(raw, DatabaseConnectionConfig):
-            write_dsn = raw.write_dsn
-            if raw.dialect == "sqlite" and not write_dsn:
-                write_dsn = raw.read_dsn
-            read_params = {"ssl": raw.ssl} if raw.ssl is not None else {}
-            write_params = {"ssl": raw.ssl} if raw.ssl is not None else {}
+            # Neither the ssl setting nor a sqlite file is a write grant: without a write DSN the connection is
+            # read-only. ssl reaches the write account through read_params, without standing in for credentials.
             return cls(
                 name=raw.name or name,
                 dialect=raw.dialect,
                 read_dsn=raw.read_dsn,
-                write_dsn=write_dsn,
-                read_params=read_params,
-                write_params=write_params,
+                write_dsn=raw.write_dsn,
+                read_params={"ssl": raw.ssl} if raw.ssl is not None else {},
                 max_rows_browse=raw.max_rows_browse,
                 query_timeout_seconds=raw.query_timeout_seconds,
             )
@@ -2442,8 +2497,6 @@ class ConnectionConfig:
             or raw.get("rw_dsn")
             or write_params.get("dsn")
         )
-        if dialect == "sqlite" and not write_dsn and not write_params and read_dsn:
-            write_dsn = read_dsn
 
         if not read_params and not read_dsn:
             base_params = {
@@ -2602,6 +2655,712 @@ def _audit_source_for_dialect(dialect: str) -> Literal["mysql", "pg"]:
     return "mysql" if dialect == "mysql" else "pg"
 
 
+_HOST_RE = re.compile(r"[A-Za-z0-9._-]+")
+_IPV6_RE = re.compile(r"[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*")
+_DATABASE_RE = re.compile(r"[\w.$-]+")
+_DEFAULT_PORT = {"mysql": 3306, "postgresql": 5432}
+_DSN_SCHEME = {"mysql": "mysql", "postgresql": "postgresql"}
+# Where a PostgreSQL connection goes and as whom, as libpq reads it. hostaddr is its own target: libpq connects
+# to the address and verifies the certificate against the host.
+_PG_TARGET_KEYS = ("host", "hostaddr", "port", "dbname", "user")
+_PG_INDIRECT_TARGET_KEYS = frozenset({"service", "servicefile"})
+# The keys a libpq URI carries in its authority and path; every other key of a keyword string goes in its query.
+_CONNINFO_AUTHORITY_KEYS = frozenset({"host", "port", "dbname", "user", "password"})
+# Keys that open a write account or target in the driver; only these make write_params count as a write credential.
+_WRITE_CREDENTIAL_PARAM_KEYS = frozenset(
+    {"dsn", "host", "port", "user", "username", "password", "database", "dbname", "path"}
+)
+# Parameters that say where a connection goes or as whom it connects. They belong to one account and never
+# cross from the read account to the write one, unlike driver settings such as ssl and charset.
+_TARGET_PARAM_KEYS = _WRITE_CREDENTIAL_PARAM_KEYS | _PG_INDIRECT_TARGET_KEYS | {"hostaddr"}
+_PG_HAND_EDIT_MESSAGE = (
+    "The stored DSN of this PostgreSQL connection cannot be rewritten safely from the panel; "
+    "edit connections.local.yaml by hand"
+)
+_WRITE_CREDENTIAL_UNEDITABLE_MESSAGE = (
+    "The stored write credential cannot be rebuilt from the panel; "
+    "edit connections.local.yaml by hand or clear it with clearWriteCredential"
+)
+_TABLE_COUNT_SQL = {
+    "sqlite": "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
+    "mysql": "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE()",
+    "postgresql": "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = %s",
+}
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _DsnParts:
+    host: str | None
+    port: int | None
+    database: str | None
+    user: str | None
+    password: str | None  # decoded
+    # The password as it can go straight back into a DSN: keeps the stored encoding and ${ENV_VAR} spelling.
+    password_text: str | None
+    # The other parameters, as a raw URL query (`name=value` pieces joined by '&').
+    query: str
+
+
+def _is_plain_host(host: str) -> bool:
+    """A hostname, an IPv4 address, or an IPv6 address: never a stray fragment of a credential."""
+    return bool(_HOST_RE.fullmatch(host)) or (host.count(":") >= 2 and bool(_IPV6_RE.fullmatch(host)))
+
+
+def _libpq_values(dsn: str) -> dict[str, str] | None:
+    """What libpq reads out of a PostgreSQL URI or keyword string, or None when libpq rejects it."""
+    try:
+        from psycopg.conninfo import conninfo_to_dict
+
+        return conninfo_to_dict(dsn)
+    except Exception:
+        return None
+
+
+def _query_key(piece: str) -> str:
+    """The parameter name of a raw `name=value` query piece, as libpq reads it.
+
+    Decoded ('+' stays '+'), and without the whitespace around the name that libpq ignores: '? password=old'
+    and '?password =old' are 'password=old', and would otherwise outlive a new password typed above them.
+    """
+    return urllib.parse.unquote(piece.partition("=")[0]).strip().lower()
+
+
+def _quote_stored(value: str | None) -> str | None:
+    """Percent-encode a value decoded from a stored DSN, leaving every ${ENV_VAR} inside as written."""
+    if value is None:
+        return None
+    return "".join(
+        "${" + part + "}" if index % 2 else urllib.parse.quote(part, safe="")
+        for index, part in enumerate(_ENV_PLACEHOLDER_RE.split(value))
+    )
+
+
+def _postgres_url(parts: _DsnParts, user_text: str | None) -> str:
+    """The URI a PostgreSQL DSN is rebuilt as from its parts and the parameters that were kept."""
+    userinfo = user_text or ""
+    if parts.password_text is not None:
+        userinfo += ":" + parts.password_text
+    host = f"[{parts.host}]" if parts.host and ":" in parts.host else parts.host or ""
+    if parts.port is not None:
+        host += f":{parts.port}"
+    url = f"postgresql://{userinfo}@{host}/{parts.database or ''}"
+    return f"{url}?{parts.query}" if parts.query else url
+
+
+def _parse_postgres_dsn(dsn: str) -> _DsnParts | None:
+    """Split a PostgreSQL URI or keyword string as libpq reads it, or None when that is not lossless.
+
+    libpq takes host, port, dbname, user, and password from the query as readily as from a URI's authority,
+    the query winning where both have them. So the parts come from libpq itself, and those keys never stay
+    in the query: left there, an old password would outlive a new one typed above it. Every other parameter
+    is kept as written, and libpq has to read the rebuilt URI exactly as the original, or the DSN is not
+    offered for a rewrite at all.
+    """
+    values = _libpq_values(dsn)
+    if values is None:
+        return None
+    host, port, database, user, password = (
+        values.get(key) for key in ("host", "port", "dbname", "user", "password")
+    )
+    # Several hosts, a socket directory, a port list: not one target that a form can show field by field.
+    if host is not None and not _is_plain_host(host):
+        return None
+    if database is not None and not _DATABASE_RE.fullmatch(database):
+        return None
+    if port is not None and not (port.isascii() and port.isdigit()):
+        return None
+    if _URL_DSN_RE.match(dsn):
+        try:
+            split = urllib.parse.urlsplit(dsn)
+        except ValueError:
+            return None
+        pieces = split.query.split("&")
+        keys = [_query_key(piece) for piece in pieces]
+        # The stored spelling of user and password survives wherever the query does not replace them.
+        user_text = split.username if split.username is not None and "user" not in keys else _quote_stored(user)
+        password_text = (
+            split.password if split.password is not None and "password" not in keys else _quote_stored(password)
+        )
+        query = "&".join(piece for piece, key in zip(pieces, keys) if key not in _CONNINFO_AUTHORITY_KEYS)
+    else:
+        user_text, password_text = _quote_stored(user), _quote_stored(password)
+        query = "&".join(
+            f"{key}={_quote_stored(value)}"
+            for key, value in values.items()
+            if key not in _CONNINFO_AUTHORITY_KEYS
+        )
+    parts = _DsnParts(host, int(port) if port else None, database or None, user, password, password_text, query)
+    return parts if _libpq_values(_postgres_url(parts, user_text)) == values else None
+
+
+def _parse_dsn(dialect: str, dsn: str | None) -> _DsnParts | None:
+    """Split a DSN into its parts, or return None when it is not a plain host/port/database target.
+
+    The passwords come back decoded: never log, serialize, or copy them into an error.
+    """
+    if not dsn:
+        return None
+    if dialect == "postgresql":
+        return _parse_postgres_dsn(dsn)
+    if not _URL_DSN_RE.match(dsn):
+        return None
+    try:
+        split = urllib.parse.urlsplit(dsn)
+        port = split.port
+    except ValueError:
+        return None
+    if not split.hostname:
+        return None
+    parts = _DsnParts(
+        host=split.hostname,
+        port=port,
+        database=urllib.parse.unquote(split.path.lstrip("/")) or None,
+        user=urllib.parse.unquote(split.username) if split.username is not None else None,
+        password=urllib.parse.unquote(split.password) if split.password is not None else None,
+        password_text=split.password,
+        query=split.query,
+    )
+    # Anything else (a raw '/' or '@' inside a password...) cannot be shown field by field.
+    if parts.host is not None and not _is_plain_host(parts.host):
+        return None
+    if parts.database is not None and not _DATABASE_RE.fullmatch(parts.database):
+        return None
+    return parts
+
+
+def _parts_from_params(params: Mapping[str, Any]) -> _DsnParts | None:
+    if not params:
+        return None
+    port = params.get("port")
+    user = params.get("user") or params.get("username")
+    password = params.get("password")
+    return _DsnParts(
+        host=params.get("host"),
+        port=int(port) if str(port or "").isdigit() else None,
+        database=params.get("database") or params.get("dbname"),
+        user=user,
+        password=password,
+        password_text=_quote_stored(password) if isinstance(password, str) and password else None,
+        query="",
+    )
+
+
+def _quote_dsn_component(value: str, *, secret: bool = False) -> str:
+    """Percent-encode a DSN user or password typed in the panel so that no character can break the DSN.
+
+    A password that is exactly one ${SAFE_DATA_DB_*} placeholder is kept as written, for the loader to expand:
+    the panel may name a database credential of that namespace, never another variable of the host. Every
+    other value, in every other field, is literal.
+    """
+    placeholder = _ENV_PLACEHOLDER_RE.fullmatch(value)
+    if secret and placeholder and placeholder.group(1).startswith(PANEL_SECRET_ENV_PREFIX):
+        return value
+    return urllib.parse.quote(value, safe="")
+
+
+def _sqlite_path_of(dsn: str | None, params: Mapping[str, Any] | None = None) -> str | None:
+    """The file a sqlite DSN names, without the URI parameters of a `file:` URI (mode=ro and the like)."""
+    try:
+        raw = _resolve_sqlite_path(dsn, params or {})
+    except DbServiceError:
+        return None
+    if raw.startswith("file:"):
+        raw = urllib.parse.unquote(raw[len("file:") :].split("?", 1)[0].split("#", 1)[0])
+    return raw or None
+
+
+def _panel_connection_summary(name: str, cfg: ConnectionConfig) -> dict[str, Any]:
+    """Panel-only view of a connection: where it points and which secrets exist, never the secrets."""
+    sqlite = cfg.dialect == "sqlite"
+    read_dsn_parts = _parse_dsn(cfg.dialect, cfg.read_dsn)
+    write_dsn_parts = _parse_dsn(cfg.dialect, cfg.write_dsn)
+    read = read_dsn_parts or _parts_from_params(cfg.read_params)
+    write = write_dsn_parts or _parts_from_params(cfg.write_params)
+
+    sqlite_path = _sqlite_path_of(cfg.read_dsn, cfg.read_params) if sqlite else None
+
+    # The port is only known once the DSN could be read; then a missing one means the dialect's default.
+    port = read.port if read else None
+    if port is None and read_dsn_parts is not None:
+        port = _DEFAULT_PORT.get(cfg.dialect)
+
+    # A password that cannot be located (unparseable DSN) is reported as present, so the UI never
+    # treats the credential as empty and offers to overwrite it.
+    has_read_password = bool(read.password) if read else False
+    has_write_password = bool(write.password) if write else False
+    has_write_credential = _has_write_credential(cfg)
+    return {
+        "name": name,
+        "dialect": cfg.dialect,
+        "hasWriteCredential": has_write_credential,
+        "host": read.host if read else None,
+        "port": port,
+        "database": read.database if read else None,
+        "user": read.user if read else None,
+        "sqlitePath": sqlite_path,
+        "hasPassword": (not sqlite) and (has_read_password or (bool(cfg.read_dsn) and read_dsn_parts is None)),
+        "writeUser": None if sqlite else (write.user if write else None),
+        "hasWritePassword": (not sqlite)
+        and has_write_credential
+        and (has_write_password or (bool(cfg.write_dsn) and write_dsn_parts is None)),
+        "maxRowsBrowse": cfg.max_rows_browse,
+        "queryTimeoutSeconds": cfg.query_timeout_seconds,
+    }
+
+
+def _has_write_credential(cfg: ConnectionConfig) -> bool:
+    """Only an explicit write DSN, or write parameters that name a place or an account, make a connection writable."""
+    return bool(cfg.write_dsn) or any(
+        cfg.write_params.get(key) is not None for key in _WRITE_CREDENTIAL_PARAM_KEYS
+    )
+
+
+def _write_connection_args(cfg: ConnectionConfig) -> tuple[str | None, dict[str, Any]]:
+    """The DSN and parameters a write connection is opened with.
+
+    Driver settings kept with the read account (ssl, charset) apply to the write account as well; nothing
+    that names a place or an account crosses over.
+    """
+    shared = {key: value for key, value in cfg.read_params.items() if key not in _TARGET_PARAM_KEYS}
+    return cfg.write_dsn, {**shared, **cfg.write_params}
+
+
+def _sqlite_write_target(dsn: str | None, params: Mapping[str, Any], connection: str) -> tuple[str, str]:
+    """The file a sqlite write connection opens, as an absolute path, and the parameters of its `file:` URI.
+
+    SQLite reads the path of a `file:` URI percent-decoded and keeps the parameters: mode=memory makes a path
+    the name of another database, which is then not a file to make absolute.
+    """
+    try:
+        raw = _resolve_sqlite_path(dsn, params)
+    except DbServiceError:
+        raw = ""
+    if not raw:
+        raise WriteTargetUnreadableError(connection)
+    if raw == ":memory:":
+        return (raw, "")
+    if not raw.startswith("file:"):
+        return (os.path.abspath(raw), "")
+    path, _, query = raw[len("file:") :].partition("?")
+    path = urllib.parse.unquote(path)
+    parameters = [tuple(urllib.parse.unquote(part).lower() for part in piece.partition("=")[::2]) for piece in query.split("&")]
+    if not path or ("mode", "memory") in parameters:
+        return (path, query)  # an in-memory database, named by the path as written
+    return (os.path.abspath(path), query)
+
+
+def _mysql_write_target(dsn: str | None, params: Mapping[str, Any], connection: str) -> tuple[Any, ...]:
+    """Where pymysql connects and as whom: read exactly as the opener reads a DSN and the parameters beside it."""
+    kwargs: dict[str, Any] = {}
+    if dsn:
+        try:
+            parsed = urllib.parse.urlparse(dsn)
+            if parsed.hostname:
+                kwargs["host"] = parsed.hostname
+            if parsed.port:
+                kwargs["port"] = parsed.port
+            if parsed.username:
+                kwargs["user"] = urllib.parse.unquote(parsed.username)
+            database = parsed.path.lstrip("/")
+            if database:
+                kwargs["database"] = database
+        except ValueError:  # a port or an IPv6 literal that urlparse cannot read: the opener fails the same way
+            raise WriteTargetUnreadableError(connection) from None
+    for key, name in (
+        ("host", "host"),
+        ("port", "port"),
+        ("user", "user"),
+        ("username", "user"),
+        ("database", "database"),
+        ("dbname", "database"),
+    ):
+        if key in params and params[key] is not None:
+            try:
+                kwargs[name] = int(params[key]) if name == "port" else params[key]
+            except (TypeError, ValueError):
+                raise WriteTargetUnreadableError(connection) from None
+    return (
+        kwargs.get("host") or "localhost",  # pymysql's own default
+        kwargs.get("port") or _DEFAULT_PORT["mysql"],
+        kwargs.get("database"),
+        kwargs.get("user"),
+    )
+
+
+def _postgres_write_target(dsn: str | None, params: Mapping[str, Any], connection: str) -> tuple[Any, ...]:
+    """Where libpq connects and as whom: hostaddr included, a comma-separated host or port list as a whole.
+
+    psycopg hands the DSN to libpq, so libpq's own reading of it is the target. Without a DSN, psycopg gets the
+    parameters as keywords, where the port is an integer and username and dbname override user and database;
+    a hostaddr parameter is not among the ones the opener passes on.
+    """
+    if any(params.get(key) is not None for key in _PG_INDIRECT_TARGET_KEYS):
+        raise WriteTargetUnreadableError(connection)
+    if dsn:
+        values = _libpq_values(dsn)
+        if values is None:
+            raise WriteTargetUnreadableError(connection)
+        if any(values.get(key) is not None for key in _PG_INDIRECT_TARGET_KEYS):
+            raise WriteTargetUnreadableError(connection)
+        return tuple(values.get(key) for key in _PG_TARGET_KEYS)
+
+    def param(*keys: str) -> Any:
+        return next((params[key] for key in keys if params.get(key) is not None), None)
+
+    port = param("port")
+    if port is not None:
+        try:
+            port = int(port)
+        except (TypeError, ValueError):  # the opener would fail on it the same way
+            raise WriteTargetUnreadableError(connection) from None
+    return (param("host"), None, port, param("dbname", "database"), param("username", "user"))
+
+
+def write_target_fingerprint(cfg: ConnectionConfig) -> str:
+    """A digest of a connection's write target: its dialect and where the write account lives, never its password.
+
+    A staging freezes it when it is created, and approving the staging has to find the connection on the same
+    target: under one name the write account may have been moved to another database, or the connection deleted
+    and created again elsewhere, in between. The target is read the way the write connection is opened, so that
+    rotating a password leaves the fingerprint as it is. A connection without a write credential has no target,
+    and one whose write DSN libpq cannot read has none that could be told from any other: both raise, and
+    nothing is staged or committed for them. The DSN itself is never digested, password included.
+    """
+    if cfg.dialect == "postgresql" and any(
+        cfg.write_params.get(key) is not None for key in _PG_INDIRECT_TARGET_KEYS
+    ):
+        raise WriteTargetUnreadableError(cfg.name)
+    if not _has_write_credential(cfg):
+        raise WriteCredentialNotConfiguredError(cfg.name)
+    dsn, params = _write_connection_args(cfg)
+    if cfg.dialect == "sqlite":
+        target = _sqlite_write_target(dsn, params, cfg.name)
+    elif cfg.dialect == "mysql":
+        target = _mysql_write_target(dsn, params, cfg.name)
+    else:
+        target = _postgres_write_target(dsn, params, cfg.name)
+    material = json.dumps([cfg.dialect, cfg.schema, *target], separators=(",", ":"), default=str)
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ConnectionForm:
+    """A validated panel form. host/port/database/user/password_text are only set for MySQL and PostgreSQL."""
+
+    dialect: str
+    host: str | None
+    port: int | None
+    database: str | None
+    user: str | None
+    password_text: str | None
+    sqlite_path: str | None
+    query: str
+    # A sqlite DSN kept as written, a `file:` URI's mode=ro included, because the form names the same file.
+    stored_dsn: str | None = None
+
+    def read_dsn(self) -> str:
+        if self.dialect == "sqlite":
+            return self.stored_dsn or self.sqlite_path or ""
+        return self.url_dsn(self.user or "", self.password_text)
+
+    def url_dsn(self, user: str, password_text: str | None) -> str:
+        """A DSN for `user` on this host/port/database; `password_text` must already be encoded.
+
+        A port or database that is unset stays unset: a write DSN rebuilt from a stored one keeps its own defaults.
+        """
+        userinfo = _quote_dsn_component(user)
+        if password_text is not None:
+            userinfo += ":" + password_text
+        host = f"[{self.host}]" if self.host and ":" in self.host else self.host
+        if self.port is not None:
+            host += f":{self.port}"
+        dsn = f"{_DSN_SCHEME[self.dialect]}://{userinfo}@{host}/{self.database or ''}"
+        return f"{dsn}?{self.query}" if self.query else dsn
+
+
+def _normalize_sqlite_path(raw: str | None) -> str:
+    if raw is None:
+        raise ConnectionConfigInvalidError("A sqlite connection needs sqlitePath")
+    if raw == ":memory:":
+        return raw
+    if "\x00" in raw:
+        raise ConnectionConfigInvalidError("'sqlitePath' contains a NUL character")
+    if _ENV_PLACEHOLDER_RE.search(raw):
+        # It would reach the YAML as written, where the loader expands placeholders.
+        raise ConnectionConfigInvalidError("'sqlitePath' may not contain a '${...}' environment variable reference")
+    try:
+        expanded = os.path.expanduser(raw)
+    except RuntimeError:
+        raise ConnectionConfigInvalidError("'sqlitePath' could not be expanded") from None
+    if not os.path.isabs(expanded):
+        raise ConnectionConfigInvalidError("'sqlitePath' must be an absolute path")
+    return os.path.normpath(expanded)
+
+
+def _names_the_same_sqlite_file(stored_dsn: str | None, path: str) -> bool:
+    """Whether a stored sqlite DSN names the file that `path` (already normalized) names.
+
+    The stored DSN is read with its ${ENV_VAR} expanded, as the daemon opens it: the panel shows that path,
+    so an edit that leaves it alone has to find the file in a DSN written with a placeholder in it.
+    """
+    if stored_dsn is None:
+        return False
+    try:
+        return _normalize_sqlite_path(_sqlite_path_of(expand_dsn_env_vars("sqlite", stored_dsn))) == path
+    except (DbServiceError, ConnectionDsnExpansionError):
+        return False
+
+
+def _without_hostaddr(query: str) -> str:
+    """The query string without hostaddr, which would keep the connection on the address of the old host.
+
+    The pieces are filtered as written: decoded and encoded again, a literal '+' would come back as a space
+    (/a+b becoming /a b in a certificate path).
+    """
+    return "&".join(piece for piece in query.split("&") if _query_key(piece) != "hostaddr")
+
+
+def _assert_pg_url_says_the_form(url: _ConnectionForm, user: str, password_text: str | None, *, host_changed: bool) -> None:
+    """What libpq reads out of a rebuilt PostgreSQL URL has to be exactly what the form put into it.
+
+    libpq takes host, port, database, user, and password from the query as readily as from the authority, so a
+    parameter left behind there, under a spelling the rewrite above does not know, would send the connection
+    elsewhere with the stored password. The URL is read with its ${ENV_VAR} expanded, as the driver gets it,
+    and by libpq itself. hostaddr keeps a connection on the address of a former host, so it only stays with
+    its own host.
+    """
+    try:
+        whole = _libpq_values(expand_dsn_env_vars("postgresql", url.url_dsn(user, password_text)))
+        # The same URL without its query: libpq's own reading of the account the form wrote, decoded by libpq.
+        account = _libpq_values(
+            expand_dsn_env_vars("postgresql", replace(url, query="").url_dsn(user, password_text))
+        )
+    except ConnectionDsnExpansionError:
+        raise ConnectionConfigInvalidError(_PG_HAND_EDIT_MESSAGE) from None
+    if whole is None or account is None:
+        raise ConnectionConfigInvalidError(_PG_HAND_EDIT_MESSAGE)
+    expected = {
+        "host": url.host,
+        "port": str(url.port) if url.port is not None else None,
+        "dbname": url.database,
+        "user": user,
+        "password": account.get("password"),
+    }
+    for key, wanted in expected.items():
+        if whole.get(key) != wanted:
+            raise ConnectionConfigInvalidError(_PG_HAND_EDIT_MESSAGE)
+    if host_changed and "hostaddr" in whole:
+        raise ConnectionConfigInvalidError(_PG_HAND_EDIT_MESSAGE)
+
+
+def _validate_connection_form(
+    form: ConnectionFormRequest,
+    *,
+    dialect: str,
+    stored: DatabaseConnectionConfig | ConnectionConfig | None,
+) -> _ConnectionForm:
+    """Check a panel form against its dialect, carrying over what the form left blank from `stored`."""
+    stored_dsn = stored.read_dsn if stored is not None and stored.dialect == dialect else None
+    if dialect == "sqlite":
+        for label, value in (
+            ("host", form.host),
+            ("port", form.port),
+            ("database", form.database),
+            ("user", form.user),
+            ("password", form.password),
+        ):
+            if value is not None:
+                raise ConnectionConfigInvalidError(f"'{label}' does not apply to a sqlite connection")
+        path = _normalize_sqlite_path(form.sqlite_path)
+        same_file = _names_the_same_sqlite_file(stored_dsn, path)
+        return _ConnectionForm("sqlite", None, None, None, None, None, path, "", stored_dsn if same_file else None)
+
+    if form.sqlite_path is not None:
+        raise ConnectionConfigInvalidError("'sqlitePath' only applies to a sqlite connection")
+    host, database, user = form.host, form.database, form.user
+    if host is None or database is None or user is None:
+        missing = [label for label, value in (("host", host), ("database", database), ("user", user)) if value is None]
+        raise ConnectionConfigInvalidError(f"A {dialect} connection needs {', '.join(missing)}")
+    host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if not _is_plain_host(host):
+        raise ConnectionConfigInvalidError("'host' must be a hostname, an IPv4 address, or a bracketed IPv6 address")
+    if not _DATABASE_RE.fullmatch(database):
+        raise ConnectionConfigInvalidError("'database' may only contain letters, digits, '_', '-', '.', and '$'")
+
+    stored_parts = _parse_dsn(dialect, stored_dsn)
+    if dialect == "postgresql" and stored_dsn and stored_parts is None:
+        # Rebuilt from the form alone, such a DSN (several hosts, a socket directory, a parameter that does not
+        # survive the rewrite) would silently lose settings, its TLS settings included.
+        raise ConnectionConfigInvalidError(_PG_HAND_EDIT_MESSAGE)
+    port = form.port or (stored_parts.port if stored_parts else None) or _DEFAULT_PORT[dialect]
+    password_text = None
+    if form.password is not None:
+        password_text = _quote_dsn_component(form.password, secret=True)
+    elif stored_parts is not None:
+        # A stored password is only good for the account it was stored with. Sent to another host, port,
+        # database, or user it would hand that server a credential that was never meant for it.
+        if stored_parts.password and (host, port, database, user) != (
+            stored_parts.host,
+            stored_parts.port or _DEFAULT_PORT[dialect],
+            stored_parts.database,
+            stored_parts.user,
+        ):
+            raise ConnectionConfigInvalidError("Password must be re-entered when changing host, port, database, or user")
+        password_text = stored_parts.password_text  # as stored: its encoding and ${ENV_VAR} spelling stay intact
+    elif stored_dsn:
+        raise ConnectionConfigInvalidError(
+            "'password' is required: the stored credential uses a format that cannot be carried over"
+        )
+    query = stored_parts.query if stored_parts else ""
+    host_changed = stored_parts is not None and host != stored_parts.host
+    if host_changed:
+        query = _without_hostaddr(query)
+    validated = _ConnectionForm(dialect, host, port, database, user, password_text, None, query)
+    if dialect == "postgresql":
+        _assert_pg_url_says_the_form(validated, user, password_text, host_changed=host_changed)
+    return validated
+
+
+def _write_dsn_after_edit(
+    form: _ConnectionForm,
+    *,
+    write_user: str | None,
+    write_password: str | None,
+    stored_write_dsn: str | None,
+) -> str | None:
+    """The write DSN an edit leaves behind, for the dialect of `form`.
+
+    The form says where the read account lives, never where the write account does. A connection's first write
+    credential is created there, as the only target the form knows. A stored one is kept as written unless its
+    own user or password changes, and is then rebuilt on its own host, port, database, and parameters: never
+    on the read account's host, which would move the write account there.
+    """
+    if write_user is None:
+        if write_password is not None:
+            raise ConnectionConfigInvalidError("'writeUser' is required when 'writePassword' is given")
+        return stored_write_dsn  # the form left the write credential alone
+
+    stored = _parse_dsn(form.dialect, stored_write_dsn)
+    if write_password is None and stored is not None and write_user == stored.user:
+        return stored_write_dsn  # the same account: untouched, host, port, and parameters included
+    if stored_write_dsn and (stored is None or not stored.host):
+        # A local socket, or a DSN that cannot be read: it names no host to rebuild on.
+        raise ConnectionConfigInvalidError(_WRITE_CREDENTIAL_UNEDITABLE_MESSAGE)
+    base = stored if stored_write_dsn else form
+    if write_password is not None:
+        password_text = _quote_dsn_component(write_password, secret=True)
+    else:
+        password_text = stored.password_text if stored is not None else None
+    rebuilt = replace(form, host=base.host, port=base.port, database=base.database, query=base.query)
+    if form.dialect == "postgresql":
+        # What libpq reads has to be what was put in, here as for the read account. A hostaddr stays: the write
+        # account is rebuilt on its own host, or on the read host, whose former address the form's query lost.
+        _assert_pg_url_says_the_form(rebuilt, write_user, password_text, host_changed=False)
+    return rebuilt.url_dsn(write_user, password_text)
+
+
+def _driver_error_text(exc: Exception) -> str:
+    args = getattr(exc, "args", None)
+    if isinstance(args, tuple) and len(args) == 2 and isinstance(args[0], int) and isinstance(args[1], str):
+        return args[1]  # pymysql reports (errno, message)
+    return str(exc)
+
+
+_CONNECTION_ERROR_CATEGORIES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Authentication failed", re.compile(r"access denied|authentication failed|invalid password|login failed", re.I)),
+    (
+        "Unknown user or role",
+        re.compile(r'(?:role|user|username) "[^"]*" does not exist|invalid username', re.I),
+    ),
+    ("Database not found", re.compile(r"unknown database|database .*does not exist", re.I)),
+    ("Host rejected by server", re.compile(r"not allowed to connect|pg_hba\.conf", re.I)),
+    ("Server is starting up or shutting down", re.compile(r"starting up|shutting down|the database system is", re.I)),
+    ("Too many connections", re.compile(r"too many connections", re.I)),
+    ("Could not open database file", re.compile(r"unable to open database file|out of memory", re.I)),
+    ("Database is locked", re.compile(r"database (?:table )?is locked", re.I)),
+    ("TLS/SSL handshake failed", re.compile(r"\bssl\b|\btls\b|certificate", re.I)),
+    (
+        "Could not resolve host",
+        re.compile(
+            r"getaddrinfo|name or service not known|nodename nor servname|could not translate host name|no such host",
+            re.I,
+        ),
+    ),
+    ("Timed out", re.compile(r"timed? ?out|timeout", re.I)),
+    (
+        "Connection refused or unreachable",
+        re.compile(
+            r"can't connect|cannot connect|connection refused|connection reset|unreachable|no route to host"
+            r"|broken pipe|server closed the connection|unexpected eof",
+            re.I,
+        ),
+    ),
+)
+# A DSN inside a message, without the punctuation that merely follows it.
+_RE_DSN_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]*[^\s'\"<>,;:.)\]}]")
+# key=value, key: value, and their quoted ("password": "...") spellings.
+_RE_SECRET_ASSIGNMENT = re.compile(r"(?i)\b(password|pwd)['\"]?\s*[=:]\s*[^\s,;)\]}]+")
+_RE_WHITESPACE_RUN = re.compile(r"\s+")
+# From this length up a password is scrubbed wherever it turns up; a shorter one only where it stands on its
+# own. As a bare substring the password "e" turns "Access denied" into "Acc<redacted>ss d<redacted>ni<redacted>d".
+_MIN_PASSWORD_LENGTH_TO_SCRUB = 4
+_RE_STANDALONE_SECRET = r"(?<!\w){}(?!\w)"
+
+
+def _connection_secrets(cfg: ConnectionConfig) -> tuple[list[str], list[str]]:
+    """Every form a connection's DSNs, then its passwords, can take inside a driver message, longest first."""
+    dsns: set[str] = set()
+    passwords: set[str] = set()
+    for dsn, params in ((cfg.read_dsn, cfg.read_params), (cfg.write_dsn, cfg.write_params)):
+        parts = _parse_dsn(cfg.dialect, dsn)
+        if dsn:
+            dsns.update((dsn, urllib.parse.quote(dsn, safe=""), urllib.parse.unquote(dsn)))
+        for candidate in (
+            parts.password if parts else None,
+            parts.password_text if parts else None,
+            params.get("password"),
+        ):
+            if isinstance(candidate, str) and candidate:
+                passwords.update((candidate, urllib.parse.quote(candidate, safe=""), urllib.parse.unquote(candidate)))
+    return sorted(dsns, key=len, reverse=True), sorted(passwords, key=len, reverse=True)
+
+
+def _safe_connection_error_message(exc: Exception, secrets: tuple[Sequence[str], Sequence[str]]) -> str:
+    """Turn a driver exception into a message the panel may show: no password, no DSN, bounded length."""
+    raw = _driver_error_text(exc)
+    dsns, passwords = secrets
+    # What is known goes first, and whole. The patterns after them would cut a password that holds a run of
+    # digits or a quote in two and leave both halves in the message.
+    detail = raw
+    for dsn in dsns:
+        detail = detail.replace(dsn, "<redacted-dsn>")
+    for password in passwords:  # longest first: a whole DSN is already gone before the password inside it
+        if len(password) >= _MIN_PASSWORD_LENGTH_TO_SCRUB:
+            detail = detail.replace(password, "<redacted>")
+        else:
+            # On its own it is a driver echoing the password, never an ordinary word.
+            detail = re.sub(_RE_STANDALONE_SECRET.format(re.escape(password)), "<redacted>", detail)
+    detail = _RE_SECRET_ASSIGNMENT.sub(r"\1=<redacted>", _RE_DSN_IN_TEXT.sub("<redacted-dsn>", detail))
+    detail = _sanitize_db_error(detail)
+    detail = _RE_WHITESPACE_RUN.sub(" ", detail).strip()
+    if len(detail) > CONNECTION_TEST_ERROR_MAX_CHARS:
+        detail = detail[: CONNECTION_TEST_ERROR_MAX_CHARS - 1] + "…"
+    category = next((label for label, pattern in _CONNECTION_ERROR_CATEGORIES if pattern.search(raw)), "Connection failed")
+    return f"{category}: {detail}" if detail else category
+
+
+def _describe_error_position(exc: Exception) -> str:
+    """Where a config error happened, without the offending value (a DSN)."""
+    if isinstance(exc, ValidationError):
+        return " at " + ", ".join(".".join(str(part) for part in error["loc"]) for error in exc.errors())
+    mark = getattr(exc, "problem_mark", None)
+    return f" at line {mark.line + 1}" if mark is not None else ""
+
+
+def _elapsed_ms(started: float) -> int:
+    return int((time.perf_counter() - started) * 1000)
+
+
 def _open_mysql_connection(dsn: str | None, params: Mapping[str, Any], *, timeout: int) -> Any:
     try:
         import pymysql
@@ -2746,6 +3505,8 @@ class DbService:
             self._masking_rules_dict = dict(resolved_rules)
 
         self._connections: dict[str, ConnectionConfig] = {}
+        # Serializes the file read-modify-write cycles below with every swap of _connections.
+        self._connections_lock = threading.RLock()
         resolved_conns = connections if connections is not None else (self._config.connections if self._config is not None else None)
         if resolved_conns is not None:
             self.reload_connections(resolved_conns)
@@ -2774,7 +3535,8 @@ class DbService:
         parsed: dict[str, ConnectionConfig] = {}
         for name, cfg in source_map.items():
             parsed[name] = ConnectionConfig.from_any(name, cfg)
-        self._connections = parsed
+        with self._connections_lock:
+            self._connections = parsed
 
     def register_connection(
         self,
@@ -2782,7 +3544,8 @@ class DbService:
         cfg: Mapping[str, Any] | ConnectionConfig | DatabaseConnectionConfig,
     ) -> ConnectionConfig:
         parsed = ConnectionConfig.from_any(name, cfg)
-        self._connections[name] = parsed
+        with self._connections_lock:
+            self._connections[name] = parsed
         return parsed
 
     def list_connections(self) -> list[dict[str, Any]]:
@@ -2790,10 +3553,16 @@ class DbService:
             {
                 "name": cfg.name,
                 "dialect": cfg.dialect,
-                "hasWriteCredential": bool(cfg.write_dsn or cfg.write_params),
+                "hasWriteCredential": _has_write_credential(cfg),
             }
             for cfg in self._connections.values()
         ]
+
+    def list_panel_connections(self) -> list[dict[str, Any]]:
+        """Panel-only summaries. They name the host, user and sqlite path, so keep them off the bridge."""
+        with self._connections_lock:
+            connections = list(self._connections.items())
+        return [_panel_connection_summary(name, cfg) for name, cfg in connections]
 
     def _get_config(self, connection: str) -> ConnectionConfig:
         if not self._connections:
@@ -2820,15 +3589,293 @@ class DbService:
         raise DbServiceError(f"Unsupported dialect: {cfg.dialect}")
 
     def _connect_write(self, cfg: ConnectionConfig) -> Any:
-        if not cfg.write_dsn and not cfg.write_params:
+        if not _has_write_credential(cfg):
             raise WriteCredentialNotConfiguredError(cfg.name)
+        dsn, params = _write_connection_args(cfg)
         if cfg.dialect == "mysql":
-            return _open_mysql_connection(cfg.write_dsn, cfg.write_params, timeout=cfg.query_timeout_seconds)
+            return _open_mysql_connection(dsn, params, timeout=cfg.query_timeout_seconds)
         if cfg.dialect == "postgresql":
-            return _open_postgres_connection(cfg.write_dsn, cfg.write_params, timeout=cfg.query_timeout_seconds)
+            return _open_postgres_connection(dsn, params, timeout=cfg.query_timeout_seconds)
         if cfg.dialect == "sqlite":
-            return _open_sqlite_connection(cfg.write_dsn, cfg.write_params, read_only=False)
+            return _open_sqlite_connection(dsn, params, read_only=False)
         raise DbServiceError(f"Unsupported dialect: {cfg.dialect}")
+
+    def staging_target_fingerprint(self, connection: str) -> str:
+        """Where a configured connection writes to, as a digest to freeze on a staging that targets it.
+
+        Raises for a connection that cannot be written to, or whose write target cannot be read.
+        """
+        return write_target_fingerprint(self._get_config(connection))
+
+    # ------------------------------------------------------------------
+    # Panel connection management: persist, hot-reload, and read-only connectivity test
+    # ------------------------------------------------------------------
+
+    def _require_config(self) -> DaemonConfig:
+        if self._config is None:
+            raise DbServiceError(
+                "Managing connections needs the daemon configuration",
+                status_code=500,
+                code="persistence_unavailable",
+            )
+        return self._config
+
+    def _load_unexpanded_connections(self, path: Path) -> ConnectionsConfig:
+        """The file as written, so that a later write keeps ${ENV_VAR} placeholders instead of the secrets."""
+        try:
+            return load_connections_config(path, expand_env=False)
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            # Never log the exception text: a validation error prints the offending value, i.e. a DSN.
+            logger.warning(
+                "Refusing to rewrite unreadable connections config (%s%s)",
+                type(exc).__name__,
+                _describe_error_position(exc),
+            )
+            raise ConnectionsConfigUnreadableError(
+                "connections.local.yaml could not be read; fix or remove it before editing connections from the panel"
+            ) from None
+
+    @staticmethod
+    def _as_loaded_at_startup(unexpanded: ConnectionsConfig) -> ConnectionsConfig:
+        """What the daemon would load from these entries: ${ENV_VAR} expanded, a DSN as its driver reads it, then validated."""
+        return expand_connections_env(unexpanded)
+
+    def _startup_connections_without(self, name: str) -> ConnectionsConfig:
+        """The connections the daemon validated at startup, minus one; nothing here needs re-validation."""
+        current = self._require_config().connections
+        return current.model_copy(
+            update={"connections": {key: value for key, value in current.connections.items() if key != name}}
+        )
+
+    def _write_connections_config(self, path: Path, unexpanded: ConnectionsConfig) -> None:
+        try:
+            write_connections_config(path, unexpanded)
+        except OSError as exc:
+            logger.error("Could not write the connections config: %s", exc)
+            raise DbServiceError(
+                "connections.local.yaml could not be written",
+                status_code=500,
+                code="connections_config_write_failed",
+            ) from None
+
+    def _apply_connections_config(self, connections: ConnectionsConfig) -> None:
+        """Make `connections` live here and in the state that owns the config path. Callers hold the lock."""
+        self.reload_connections(connections)
+        state_config = getattr(self._state, "config", None)
+        for config in (self._config, state_config):
+            if config is not None:
+                config.connections = connections
+
+    def save_connection(self, request: ConnectionUpsertRequest) -> dict[str, Any]:
+        """Create, edit, or rename a connection in connections.local.yaml and make it live immediately."""
+        config = self._require_config()
+        path = config.connections_config_path
+        with self._connections_lock:
+            stored = self._load_unexpanded_connections(path)
+            previous = request.previous_name
+            old: DatabaseConnectionConfig | None = None
+            if previous is None:
+                if request.name in stored.connections:
+                    raise ConnectionAlreadyExistsError(request.name)
+            elif previous != request.name and request.name in stored.connections:
+                raise ConnectionAlreadyExistsError(request.name)
+            else:
+                old = stored.connections.get(previous)
+                if old is None:
+                    raise ConnectionNotFoundError(previous)
+
+            # A dialect change starts over: none of the old credentials carries across.
+            editable = old if old is not None and old.dialect == request.dialect else None
+            form = _validate_connection_form(request, dialect=request.dialect, stored=editable)
+            write_dsn = None
+            if not request.clear_write_credential:
+                if request.dialect == "sqlite":
+                    # The panel has no write field for sqlite. An explicit write DSN stays as written while the
+                    # connection keeps its file, and goes once it names another file, which that DSN does not
+                    # point to.
+                    write_dsn = editable.write_dsn if editable is not None and form.stored_dsn is not None else None
+                else:
+                    write_dsn = _write_dsn_after_edit(
+                        form,
+                        write_user=request.write_user,
+                        write_password=request.write_password,
+                        stored_write_dsn=editable.write_dsn if editable is not None else None,
+                    )
+
+            entry_values: dict[str, Any] = {
+                "name": request.name,
+                "dialect": request.dialect,
+                "read_dsn": form.read_dsn(),
+                "write_dsn": write_dsn,
+                "ssl": old.ssl if old is not None else None,
+                "max_rows_browse": request.max_rows_browse
+                if request.max_rows_browse is not None
+                else (old.max_rows_browse if old is not None else None),
+                "query_timeout_seconds": request.query_timeout_seconds
+                if request.query_timeout_seconds is not None
+                else (old.query_timeout_seconds if old is not None else None),
+            }
+            try:
+                # Dropping the None keys lets a new connection take the model's own defaults.
+                entry = DatabaseConnectionConfig(**{key: value for key, value in entry_values.items() if value is not None})
+            except ValidationError:
+                raise ConnectionConfigInvalidError("The connection settings are not valid") from None
+
+            # An edited or renamed connection keeps its place in the file.
+            updated = {request.name if key == previous else key: value for key, value in stored.connections.items()}
+            updated[request.name] = entry
+            unexpanded = ConnectionsConfig(connections=updated)
+            try:
+                live = self._as_loaded_at_startup(unexpanded)
+            except (ValidationError, ConfigValidationError) as exc:
+                logger.warning("Refusing to write a connections config that would not load (%s)", _describe_error_position(exc))
+                raise ConnectionsConfigUnreadableError(
+                    "connections.local.yaml would not load after this change; "
+                    "check the ${ENV_VAR} placeholders of every connection"
+                ) from None
+            self._write_connections_config(path, unexpanded)
+            self._apply_connections_config(live)
+            return {
+                "ok": True,
+                "connection": _panel_connection_summary(request.name, self._connections[request.name]),
+                "connections": self.list_panel_connections(),
+            }
+
+    def delete_connection(self, name: str) -> dict[str, Any]:
+        """Remove a connection from connections.local.yaml and make the removal live immediately."""
+        path = self._require_config().connections_config_path
+        with self._connections_lock:
+            stored = self._load_unexpanded_connections(path)
+            in_file = name in stored.connections
+            if not in_file and name not in self._connections:
+                raise ConnectionNotFoundError(name)
+            if in_file:
+                unexpanded = ConnectionsConfig(connections={key: value for key, value in stored.connections.items() if key != name})
+                try:
+                    live = self._as_loaded_at_startup(unexpanded)
+                except (ValidationError, ConfigValidationError):
+                    # A remaining entry is broken (edited by hand since startup); still let this one go.
+                    live = self._startup_connections_without(name)
+                self._write_connections_config(path, unexpanded)
+            else:
+                live = self._startup_connections_without(name)
+            self._apply_connections_config(live)
+            return {"ok": True, "deleted": True, "name": name, "connections": self.list_panel_connections()}
+
+    def _unresolved_env_placeholders(self, name: str | None, dsn: str) -> list[str]:
+        """${VAR} placeholders of a draft or a saved connection that the daemon environment does not define."""
+        sources = [dsn]
+        if name is not None and self._config is not None:
+            try:
+                saved = load_connections_config(self._config.connections_config_path, expand_env=False).connections.get(name)
+            except (OSError, ValueError, yaml.YAMLError):
+                saved = None
+            if saved is not None:
+                sources.append(saved.read_dsn)
+        unresolved: list[str] = []
+        for source in sources:
+            for var_name in _ENV_PLACEHOLDER_RE.findall(source):
+                if not os.environ.get(var_name) and var_name not in unresolved:
+                    unresolved.append(var_name)
+        return unresolved
+
+    @staticmethod
+    def _connection_test_failure(cfg: ConnectionConfig, started: float, message: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "code": "CONNECTION_TEST_FAILED",
+            "message": message,
+            "dialect": cfg.dialect,
+            "durationMs": _elapsed_ms(started),
+            "readOnlyVerified": False,
+        }
+
+    def test_connection(self, request: ConnectionTestRequest) -> dict[str, Any]:
+        """Test a saved connection by name, or an unsaved form draft, without saving anything."""
+        started = time.perf_counter()
+        if request.dialect is None:
+            draft_fields = (request.host, request.port, request.database, request.user, request.password, request.sqlite_path)
+            if any(value is not None for value in draft_fields):
+                raise ConnectionConfigInvalidError("Send either existingName on its own, or the full draft including dialect")
+            if request.existing_name is None:
+                raise ConnectionConfigInvalidError("existingName or dialect is required")
+            probe = self._get_config(request.existing_name)
+            raw_dsn = probe.read_dsn or ""
+        else:
+            stored = self._get_config(request.existing_name) if request.existing_name is not None else None
+            same_dialect = stored if stored is not None and stored.dialect == request.dialect else None
+            form = _validate_connection_form(request, dialect=request.dialect, stored=same_dialect)
+            raw_dsn = form.read_dsn()
+            try:
+                # A draft may name a ${SAFE_DATA_DB_*} variable as its password: it is opened with the value.
+                expanded_dsn = expand_dsn_env_vars(request.dialect, raw_dsn)
+            except ConnectionDsnExpansionError:
+                raise ConnectionConfigInvalidError(
+                    "An environment variable is used where the DSN cannot hold its value"
+                ) from None
+            probe = ConnectionConfig(
+                name=request.existing_name or "draft",
+                dialect=request.dialect,
+                read_dsn=expanded_dsn,
+                read_params=dict(same_dialect.read_params) if same_dialect is not None else {},
+                schema=same_dialect.schema if same_dialect is not None else None,
+                query_timeout_seconds=CONNECTION_TEST_TIMEOUT_SECONDS,
+            )
+        unresolved = self._unresolved_env_placeholders(request.existing_name, raw_dsn)
+        if unresolved:
+            missing = ", ".join(f"${{{var_name}}}" for var_name in unresolved)
+            return self._connection_test_failure(probe, started, f"Environment variable not set in the daemon environment: {missing}")
+        return self.test_readonly_connection(probe)
+
+    def test_readonly_connection(self, cfg: ConnectionConfig) -> dict[str, Any]:
+        """Open `cfg` read-only, count its tables, and close it. A failed test is reported, never raised."""
+        started = time.perf_counter()
+        probe = ConnectionConfig(
+            name=cfg.name,
+            dialect=cfg.dialect,
+            read_dsn=cfg.read_dsn,
+            read_params=dict(cfg.read_params),
+            schema=cfg.schema,
+            query_timeout_seconds=CONNECTION_TEST_TIMEOUT_SECONDS,
+        )
+        try:
+            table_count = self._count_tables_readonly(probe, started + CONNECTION_TEST_TIMEOUT_SECONDS)
+        except Exception as exc:
+            message = _safe_connection_error_message(exc, _connection_secrets(cfg))
+            logger.info("Read-only connection test failed for '%s' (%s): %s", cfg.name, type(exc).__name__, message)
+            return self._connection_test_failure(cfg, started, message)
+        return {
+            "ok": True,
+            "dialect": cfg.dialect,
+            "tableCount": table_count,
+            "durationMs": _elapsed_ms(started),
+            "readOnlyVerified": True,
+        }
+
+    def _count_tables_readonly(self, cfg: ConnectionConfig, deadline: float) -> int:
+        conn = self._connect_readonly(cfg)
+        try:
+            if cfg.dialect == "sqlite":
+                row = conn.execute(_TABLE_COUNT_SQL["sqlite"]).fetchone()
+            elif cfg.dialect == "mysql":
+                with conn.cursor() as cur:
+                    cur.execute(_TABLE_COUNT_SQL["mysql"])
+                    row = cur.fetchone()
+            else:
+                # psycopg has no read timeout of its own, so bound the query on the server side.
+                remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+                with conn.cursor() as cur:
+                    cur.execute("SELECT set_config('statement_timeout', %s, true)", (str(remaining_ms),))
+                    cur.fetchall()
+                    cur.execute(_TABLE_COUNT_SQL["postgresql"], (cfg.schema or "public",))
+                    row = cur.fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            for cleanup in (conn.rollback, conn.close):
+                try:
+                    cleanup()
+                except Exception:
+                    pass
 
     def _tokenize(self, kind: str, plaintext: str) -> str:
         return self._vault.register(kind, plaintext)
@@ -3070,7 +4117,23 @@ class DbService:
     # Tool 1: db_schema
     # ------------------------------------------------------------------
     def db_schema(self, connection: str, table: str | None = None) -> dict[str, Any]:
+        return self._read_schema(self._get_config(connection), table)
+
+    def schema_and_write_target(self, connection: str, table: str | None = None) -> tuple[dict[str, Any], str]:
+        """The schema of a connection and its write-target fingerprint, from one look at its configuration.
+
+        xlsx_run_pipeline checks rows against the first and freezes the second on the staging. Looked up apart,
+        a connection saved from the panel in between pairs one configuration's schema with another's target,
+        and rows checked against the first would commit to the second.
+        """
         cfg = self._get_config(connection)
+        if table is not None:
+            _validate_identifier(table, "table")
+        # First: a connection that is no write target is refused before anything is opened for it.
+        fingerprint = write_target_fingerprint(cfg)
+        return self._read_schema(cfg, table), fingerprint
+
+    def _read_schema(self, cfg: ConnectionConfig, table: str | None) -> dict[str, Any]:
         if table is not None:
             _validate_identifier(table, "table")
         conn = self._connect_readonly(cfg)
@@ -4037,6 +5100,12 @@ class DbService:
             _validate_identifier(kcol, "key_column")
 
         cfg = self._get_config(target_connection)
+        # Between the staging and its approval the write account may have moved to another database, or the
+        # connection may have been deleted and created again elsewhere. Rows reviewed for one target never
+        # go to another, so this is checked before any write connection is opened.
+        recorded = str(_get("target_fingerprint") or _get("targetFingerprint") or "")
+        if not hmac.compare_digest(recorded, write_target_fingerprint(cfg)):
+            raise StagingTargetChangedError(staging_id, target_connection)
         conn = self._connect_write(cfg)
         try:
             # 1. Verify MySQL target table uses transactional InnoDB engine.

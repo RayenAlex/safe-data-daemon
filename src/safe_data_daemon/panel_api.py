@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import urllib.parse
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -37,7 +38,12 @@ from .audit_store import (
     FlowStep,
     validate_placeholder_token,
 )
-from .config import classify_token, utc_now_iso
+from .config import (
+    ConnectionTestRequest,
+    ConnectionUpsertRequest,
+    classify_token,
+    utc_now_iso,
+)
 from .db_service import (
     HARD_BROWSE_MAX_ROWS,
     MAX_MASKED_QUERY_ROWS,
@@ -376,6 +382,9 @@ class XlsxRunPipelineToolRequest(BaseModel):
 # Internal Helpers & Auth Dependencies
 # ---------------------------------------------------------------------------
 
+# Serializes the first build of a DbService; see _get_db_service.
+_DB_SERVICE_INIT_LOCK = threading.Lock()
+
 
 def _get_daemon_state(request: Request) -> DaemonState:
     daemon_state: DaemonState | None = getattr(request.app.state, "daemon", None)
@@ -555,20 +564,18 @@ def _ensure_dataset_index(
 def _get_db_service(request: Request) -> DbService:
     pipeline = _get_masking_pipeline(request)
     existing: DbService | None = getattr(request.app.state, "db_service", None)
-    if existing is not None:
-        if existing._masking_pipeline is None:
-            existing._masking_pipeline = pipeline
-        return existing
-    state = _get_daemon_state(request)
-    svc = DbService(
-        config=state.config,
-        state=state,
-        audit_store=state.audit_store,
-        vault=state.vault,
-        masking_pipeline=pipeline,
-    )
-    request.app.state.db_service = svc
-    return svc
+    if existing is None:
+        # First requests can arrive together (create_app makes the service up front; an app that only mounts
+        # this router does not). A second service would bring its own connection table and its own lock over
+        # connections.local.yaml, so every request has to leave with the first one's.
+        with _DB_SERVICE_INIT_LOCK:
+            existing = getattr(request.app.state, "db_service", None)
+            if existing is None:
+                existing = DbService(state=_get_daemon_state(request))
+                request.app.state.db_service = existing
+    if existing._masking_pipeline is None:
+        existing._masking_pipeline = pipeline
+    return existing
 
 
 def _get_duckdb_runner(request: Request) -> DuckDBRunner:
@@ -862,7 +869,43 @@ def create_panel_router(
         _role: Any = Depends(panel_auth),
     ) -> dict[str, Any]:
         db_service = _get_db_service(request)
-        return {"connections": db_service.list_connections()}
+        return {"connections": db_service.list_panel_connections()}
+
+    @router.post("/connections")
+    def save_connection(
+        payload: ConnectionUpsertRequest,
+        request: Request,
+        _role: Any = Depends(panel_auth),
+    ) -> dict[str, Any]:
+        db_service = _get_db_service(request)
+        try:
+            return db_service.save_connection(payload)
+        except DbServiceError as exc:
+            _raise_for_db_error(exc)
+
+    @router.post("/connections/test")
+    def test_connection(
+        payload: ConnectionTestRequest,
+        request: Request,
+        _role: Any = Depends(panel_auth),
+    ) -> dict[str, Any]:
+        db_service = _get_db_service(request)
+        try:
+            return db_service.test_connection(payload)
+        except DbServiceError as exc:
+            _raise_for_db_error(exc)
+
+    @router.post("/connections/{name}/delete")
+    def delete_connection(
+        name: str,
+        request: Request,
+        _role: Any = Depends(panel_auth),
+    ) -> dict[str, Any]:
+        db_service = _get_db_service(request)
+        try:
+            return db_service.delete_connection(name)
+        except DbServiceError as exc:
+            _raise_for_db_error(exc)
 
     @router.post("/datasets")
     async def upload_dataset(
@@ -2117,8 +2160,17 @@ def create_bridge_router(
             )
 
         constraints: list[ColumnConstraint] = []
+        target_fingerprint: str | None = None
         try:
-            schema_info = db_service.db_schema(payload.target_connection, table=payload.target_table)
+            if payload.exec_mode == "stage_real":
+                # One look at the connection: its schema, and where its write account lives now, which the
+                # panel checks again before the commit. Read apart, a connection saved in between would pair
+                # one configuration's schema with another's target.
+                schema_info, target_fingerprint = db_service.schema_and_write_target(
+                    payload.target_connection, table=payload.target_table
+                )
+            else:
+                schema_info = db_service.db_schema(payload.target_connection, table=payload.target_table)
             constraints = _build_constraints_from_schema(schema_info, payload.target_table)
         except ConnectionNotFoundError:
             if payload.exec_mode == "stage_real":
@@ -2129,10 +2181,10 @@ def create_bridge_router(
                         "message": f"Unknown target_connection: {payload.target_connection}",
                     },
                 )
-        except DbServiceError:
+        except DbServiceError as exc:
             # Allow test_dummy even if target DB schema lookup is unavailable.
             if payload.exec_mode == "stage_real":
-                raise
+                _raise_for_db_error(exc)
 
         try:
             result = runner.run_phase1_pipeline(
@@ -2284,6 +2336,7 @@ def create_bridge_router(
                 write_mode=payload.write_mode,
                 staging_table_name=final_result.staging_table,
                 duckdb_path=ds.duckdb_path,
+                target_fingerprint=target_fingerprint or "",
                 commit_id=final_result.commit_id or "",
                 status="pending_review",
                 stats=final_result.stats.to_dict(),

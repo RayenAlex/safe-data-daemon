@@ -134,6 +134,9 @@ class StagingRecord:
     write_mode: WriteMode
     staging_table_name: str
     duckdb_path: Path
+    # Where the write account of target_connection lived when the staging was created; a commit is refused
+    # while the connection no longer writes there.
+    target_fingerprint: str = ""
     commit_id: str = ""
     status: StagingStatus = "pending_review"
     stats: dict[str, Any] = field(default_factory=dict)

@@ -398,6 +398,8 @@ def test_p1_1_tz_timestamp_stable_and_drift_rejected_and_p1_2_blocks_delete(tmp_
             tier="L1",
         )
     )
+    # What xlsx_run_pipeline freezes on every staging it registers: where the write account lives.
+    db_svc = DbService(config=cfg, state=state)
     stg = StagingRecord(
         staging_id=pipe.staging_id or "",
         dataset_id="ds_deadbeef00000001",
@@ -407,6 +409,7 @@ def test_p1_1_tz_timestamp_stable_and_drift_rejected_and_p1_2_blocks_delete(tmp_
         write_mode="insert",
         staging_table_name=pipe.staging_table or "",
         duckdb_path=ingest.duckdb_path,
+        target_fingerprint=db_svc.staging_target_fingerprint("prod"),
     )
     state.register_staging(stg)
 
@@ -420,7 +423,6 @@ def test_p1_1_tz_timestamp_stable_and_drift_rejected_and_p1_2_blocks_delete(tmp_
     state.release_staging_commit_claim(stg.staging_id)
 
     # P1-1: Unmodified tz-aware snapshot commits cleanly with identical re-computed hash!
-    db_svc = DbService(config=cfg, state=state)
     ok_res = db_svc.approve_and_commit_staging(stg, staging_hash=stg.staging_hash)
     assert ok_res["rowsAffected"] == 1
 

@@ -177,11 +177,12 @@ def test_bridge_lists_only_alias_dialect_and_capability_flags(make_daemon: Calla
     resp = env["client"].post(LIST_CONNECTIONS_URL, headers=env["bridge_headers"], json={})
 
     assert resp.status_code == 200
+    # crm_sqlite has no write DSN: its file alone is not a write credential.
     assert resp.json() == {
         "connections": [
             {"name": "ledger_mysql", "dialect": "mysql", "readOnly": True, "hasWriteCredential": True},
             {"name": "analytics_pg", "dialect": "postgresql", "readOnly": True, "hasWriteCredential": False},
-            {"name": "crm_sqlite", "dialect": "sqlite", "readOnly": True, "hasWriteCredential": True},
+            {"name": "crm_sqlite", "dialect": "sqlite", "readOnly": True, "hasWriteCredential": False},
         ],
         "count": 3,
     }
